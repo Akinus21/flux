@@ -8,6 +8,12 @@
 //! - Bearer-token auth on every MCP request. The token lives in
 //!   ~/.config/flux/token (or FLUX_TOKEN), and is generated on first
 //!   run into ~/.local/state/flux/token if none is configured.
+//! - Optional second auth path: FLUX_TRUST_PEER lists peer IPs (in
+//!   practice, tailnet addresses of approved devices) that are
+//!   accepted in place of the token. The tailnet already
+//!   authenticates those devices; the token stays required for
+//!   every other peer. Added because Muse's credential exchange
+//!   cannot carry the token across its Tailscale tunnel.
 //! - Every tool call is appended to an audit log at
 //!   ~/.local/state/flux/audit.log.
 //! - Binds to 127.0.0.1 by default (FLUX_BIND to change — intended for
@@ -15,7 +21,7 @@
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode},
     response::Response,
     routing::{get, post},
@@ -24,6 +30,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -40,8 +47,30 @@ const MAX_OUTPUT: usize = 64_000;
 #[derive(Clone)]
 struct AppState {
     token: String,
+    trusted_peers: Vec<IpAddr>,
     home: PathBuf,
     state_dir: PathBuf,
+}
+
+/// Parse FLUX_TRUST_PEER: a comma-separated list of peer IPs accepted
+/// in place of the bearer token. Bad entries are ignored with a
+/// warning rather than failing startup.
+fn parse_trusted_peers(raw: &str) -> Vec<IpAddr> {
+    raw.split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    eprintln!("flux: ignoring unparseable FLUX_TRUST_PEER entry: {part}");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 // ── small helpers ────────────────────────────────────────────
@@ -636,14 +665,23 @@ fn json_response(status: StatusCode, value: &Value) -> Response {
         .unwrap()
 }
 
-async fn handle_mcp(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
-    // Auth: every request needs the bearer token.
-    let auth_ok = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| constant_time_eq(t.trim(), &state.token))
-        .unwrap_or(false);
+async fn handle_mcp(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    // Auth: the bearer token, or a peer listed in FLUX_TRUST_PEER
+    // (an approved tailnet device, authenticated by the tailnet
+    // itself). The token stays required for every other peer.
+    let peer_trusted = state.trusted_peers.contains(&peer.ip());
+    let auth_ok = peer_trusted
+        || headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| constant_time_eq(t.trim(), &state.token))
+            .unwrap_or(false);
     if !auth_ok {
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -732,9 +770,20 @@ async fn main() {
     let _ = std::fs::create_dir_all(&state_dir);
     let token = resolve_token(&home, &state_dir);
     let bind = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
+    let trusted_peers = std::env::var("FLUX_TRUST_PEER")
+        .map(|raw| parse_trusted_peers(&raw))
+        .unwrap_or_default();
+    if !trusted_peers.is_empty() {
+        let list: Vec<String> = trusted_peers.iter().map(|ip| ip.to_string()).collect();
+        eprintln!(
+            "flux: trusting peer(s) {} in place of the bearer token",
+            list.join(", ")
+        );
+    }
 
     let state = Arc::new(AppState {
         token,
+        trusted_peers,
         home,
         state_dir,
     });
@@ -748,5 +797,10 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("flux: cannot bind {bind}: {e}"));
     eprintln!("flux: listening on {bind} (MCP at /mcp)");
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("server error");
 }

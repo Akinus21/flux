@@ -13,6 +13,11 @@ systemd **user** service — it never holds root.
 - **Binds to `127.0.0.1:8377` by default.** Set `FLUX_BIND` to a
   Tailscale or LAN address to reach it from another machine. Never
   bind it to a public interface.
+- **Optional peer trust:** `FLUX_TRUST_PEER` takes a comma-separated
+  list of peer IPs accepted in place of the token. Intended for one
+  approved Tailscale device (the tailnet authenticates it); the
+  token stays required for every other peer. Leave it unset unless
+  a client genuinely cannot present the token.
 - **Elevation is always asked.** `run_elevated` and `bootc_upgrade`
   go through `pkexec`: polkit shows the authentication dialog on the
   user's own desktop and the command runs only if they approve.
