@@ -18,8 +18,10 @@
 //!   ~/.local/state/flux/audit.log.
 //! - Binds to 127.0.0.1 by default. FLUX_BIND=tailscale binds this
 //!   machine's own Tailscale IPv4 instead, so a standalone install
-//!   needs no hand-copied addresses: install Flux, `tailscale up`,
-//!   start Flux. A literal address still works; never bind a public
+//!   needs no hand-copied addresses: install Flux, start it, and
+//!   click the Tailscale login link it surfaces (it runs the
+//!   `tailscale up` flow itself when the machine is not yet on the
+//!   tailnet). A literal address still works; never bind a public
 //!   interface.
 
 use axum::{
@@ -155,6 +157,86 @@ fn resolve_peer_by_name(name: &str) -> Result<IpAddr, String> {
         }
     }
     Err(format!("no tailnet device named {name}"))
+}
+
+/// The tailnet backend state from `tailscale status --json`
+/// ("Running", "NeedsLogin", "Stopped", ...), if it can be read.
+fn tailscale_backend_state() -> Option<String> {
+    let out = run_tailscale(&["status", "--json"]).ok()?;
+    let status: Value = serde_json::from_str(&out).ok()?;
+    status
+        .get("BackendState")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Make a Tailscale login URL impossible to miss: log it, drop it
+/// in the state dir, and raise a desktop notification (best effort —
+/// the user is normally sitting at this machine on first run).
+fn surface_login_url(state_dir: &Path, url: &str) {
+    eprintln!("flux: Tailscale login required — authorize this machine at: {url}");
+    let _ = std::fs::write(state_dir.join("tailscale-login.txt"), format!("{url}\n"));
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "Flux",
+            "Tailscale login",
+            &format!("Authorize this machine: {url}"),
+        ])
+        .status();
+}
+
+/// One `tailscale up` attempt. The command blocks until the user
+/// completes (or abandons) the browser login; its stderr is streamed
+/// to ours, and any login URL in it is surfaced as it appears.
+fn tailscale_up_attempt(state_dir: &Path, argv: &[String]) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", argv.join(" ")))?;
+    let stderr = child.stderr.take().expect("stderr piped");
+    for line in BufReader::new(stderr).lines() {
+        let line = line.map_err(|e| format!("reading tailscale output: {e}"))?;
+        eprintln!("flux: tailscale: {line}");
+        if let Some(url) = line.split_whitespace().find(|w| w.starts_with("https://login.tailscale.com")) {
+            surface_login_url(state_dir, url);
+        }
+    }
+    let status = child.wait().map_err(|e| format!("tailscale up: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} exited with {status}", argv.join(" ")))
+    }
+}
+
+/// Ensure the tailnet is up, starting the login flow when it is
+/// not. On a fresh install this is the one interactive step: Flux
+/// runs `tailscale up` (via pkexec when a plain run lacks the
+/// rights — polkit asks on the desktop, like every other elevation
+/// in Flux), surfaces the login URL, and waits for the user to
+/// authorize the machine in their browser.
+fn ensure_tailscale_up(state_dir: &Path) -> Result<(), String> {
+    if tailscale_backend_state().as_deref() == Some("Running") {
+        return Ok(());
+    }
+    eprintln!("flux: Tailscale is not logged in — starting the login flow…");
+    let cli = tailscale_cli().to_string_lossy().into_owned();
+    let plain = vec![cli.clone(), "up".to_string()];
+    if let Err(e) = tailscale_up_attempt(state_dir, &plain) {
+        eprintln!("flux: plain `tailscale up` did not complete ({e}); retrying via pkexec…");
+        let elevated = vec!["pkexec".to_string(), cli, "up".to_string()];
+        tailscale_up_attempt(state_dir, &elevated)?;
+    }
+    match tailscale_backend_state().as_deref() {
+        Some("Running") => Ok(()),
+        other => Err(format!(
+            "Tailscale is still not running (state: {})",
+            other.unwrap_or("unknown")
+        )),
+    }
 }
 
 /// Resolve the FLUX_BIND value. `tailscale` (or `tailscale:<port>`)
@@ -866,6 +948,20 @@ async fn main() {
     let _ = std::fs::create_dir_all(&state_dir);
     let token = resolve_token(&home, &state_dir);
     let bind_raw = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
+    let trust_raw = std::env::var("FLUX_TRUST_PEER").unwrap_or_default();
+    // Anything that resolves through the tailnet first makes sure
+    // the tailnet is actually up, running the login flow on a fresh
+    // install.
+    let needs_tailscale = bind_raw == "tailscale"
+        || bind_raw.starts_with("tailscale:")
+        || trust_raw.contains("name:");
+    if needs_tailscale {
+        if let Err(e) = ensure_tailscale_up(&state_dir) {
+            eprintln!("flux: {e}");
+            eprintln!("flux: log in with `tailscale up` (or `sudo tailscale up`), then restart Flux.");
+            std::process::exit(1);
+        }
+    }
     let bind = match resolve_bind(&bind_raw) {
         Ok(bind) => bind,
         Err(e) => {
@@ -874,9 +970,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let trusted_peers = std::env::var("FLUX_TRUST_PEER")
-        .map(|raw| parse_trusted_peers(&raw))
-        .unwrap_or_default();
+    let trusted_peers = parse_trusted_peers(&trust_raw);
     if !trusted_peers.is_empty() {
         let list: Vec<String> = trusted_peers.iter().map(|ip| ip.to_string()).collect();
         eprintln!(

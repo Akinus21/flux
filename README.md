@@ -14,7 +14,7 @@ default in Niello OS.
 You need [Tailscale](https://tailscale.com) — Flux is reached over
 your tailnet, never the public internet.
 
-1. Join your tailnet: `sudo tailscale up`
+1. Install Tailscale (the package — no login yet).
 2. Install Flux:
    - Homebrew: `brew install akinus21/tap/flux`, then
      `brew services start flux`
@@ -22,6 +22,14 @@ your tailnet, never the public internet.
      `flux.service` to `~/.config/systemd/user/`, adjust
      `ExecStart` to the binary's path, and
      `systemctl --user enable --now flux`
+
+   On first start Flux notices the machine is not on the tailnet
+   and runs the Tailscale login itself: approve the polkit prompt
+   if one appears, then open the login link Flux shows (desktop
+   notification, service log, and
+   `~/.local/state/flux/tailscale-login.txt`) and authorize the
+   machine. Flux waits, then starts serving. Later starts skip
+   this — the login persists.
 3. Point your MCP client at
    `http://<this-machine>.<your-tailnet>.ts.net:8377/mcp` with
    header `Authorization: Bearer <token>`. The token is generated
@@ -40,7 +48,11 @@ security model below.
   token like an SSH key.
 - **Binds to `127.0.0.1:8377` by default.** `FLUX_BIND=tailscale`
   binds this machine's own Tailscale IPv4, resolved at startup (the
-  shipped service units and the Homebrew service use this). A
+  shipped service units and the Homebrew service use this). In
+  tailscale mode Flux also starts the `tailscale up` login flow
+  when the machine is not yet on the tailnet — via pkexec when a
+  plain run lacks the rights, so the ask happens on the desktop,
+  and the login URL is surfaced by notification and in the log. A
   literal address also works. Never bind a public interface.
 - **Optional peer trust:** `FLUX_TRUST_PEER` takes a comma-separated
   list of peers accepted in place of the token — literal IPs, or
