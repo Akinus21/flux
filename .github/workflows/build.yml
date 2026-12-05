@@ -120,9 +120,10 @@ jobs:
           echo "sha256=$SHA256" >> $GITHUB_OUTPUT
           echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
 
-      # The taps are pushed via per-repo deploy keys (write access to
-      # exactly one tap each), stored as this repo's TAP_DEPLOY_KEY /
-      # TAP_DEPLOY_KEY_FORGE secrets — no broad PAT in CI.
+      # The tap is pushed via a per-repo deploy key (write access to
+      # homebrew-tap only), stored as this repo's TAP_DEPLOY_KEY secret
+      # — no broad PAT in CI. The old homebrew-akinus21-forge tap was
+      # retired on 2026-12-05.
       - name: Checkout homebrew-tap
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/checkout@v4
@@ -131,15 +132,7 @@ jobs:
           ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
           path: tap-homebrew-tap
 
-      - name: Checkout homebrew-akinus21-forge
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/checkout@v4
-        with:
-          repository: Akinus21/homebrew-akinus21-forge
-          ssh-key: ${{ secrets.TAP_DEPLOY_KEY_FORGE }}
-          path: tap-homebrew-forge
-
-      - name: Update homebrew taps
+      - name: Update homebrew tap
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: |
           git config --global user.email "flux-bot@akinus21.com"
@@ -151,23 +144,14 @@ jobs:
 
           export FLUX_VERSION="${NEW_TAG#v}"
 
-          # homebrew-tap tracks master; homebrew-akinus21-forge tracks main.
-          for spec in "tap-homebrew-tap master" "tap-homebrew-forge main"; do
-            set -- $spec
-            TAP_DIR="$GITHUB_WORKSPACE/$1"
-            TAP_BRANCH="$2"
+          cd "$GITHUB_WORKSPACE/tap-homebrew-tap"
+          mkdir -p Formula
 
-            cd "$TAP_DIR"
-            mkdir -p Formula
+          sed -e "s|{{VERSION}}|${FLUX_VERSION}|g" \
+              -e "s|{{URL}}|${BINARY_URL}|g" \
+              -e "s|{{SHA256}}|${SHA256}|g" \
+              "$GITHUB_WORKSPACE/.github/workflows/flux_formula.tpl" > Formula/flux.rb
 
-            sed -e "s|{{VERSION}}|${FLUX_VERSION}|g" \
-                -e "s|{{URL}}|${BINARY_URL}|g" \
-                -e "s|{{SHA256}}|${SHA256}|g" \
-                "$GITHUB_WORKSPACE/.github/workflows/flux_formula.tpl" > Formula/flux.rb
-
-            git add Formula/flux.rb
-            git commit -m "Update flux to ${NEW_TAG}"
-            git push origin "HEAD:${TAP_BRANCH}"
-
-            cd "$GITHUB_WORKSPACE"
-          done
+          git add Formula/flux.rb
+          git commit -m "Update flux to ${NEW_TAG}"
+          git push origin "HEAD:master"
