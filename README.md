@@ -82,6 +82,15 @@ security model below.
 | `journal` | Recent user journal entries |
 | `screenshot` | Desktop screenshot (grim), returned as an image |
 | `system_info` | Host, OS, kernel, uptime, bootc summary |
+| `pointer_move` / `pointer_move_relative` | Move the mouse pointer (ydotool) |
+| `pointer_click` | Click left / right / middle (ydotool) |
+| `type_text` / `key_press` | Type text, press keys and combos like `ctrl+c` (ydotool) |
+
+The input tools need the `ydotool` package and its daemon:
+`systemctl enable --now ydotool` (the daemon owns `/dev/uinput`;
+its socket must be reachable by your user — Niello ships it
+preconfigured). Without it, the tools return the daemon's error
+plus that hint.
 
 ## Running
 

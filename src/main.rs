@@ -428,6 +428,148 @@ async fn run_shell(command: &str, timeout_secs: u64) -> CmdOut {
     run_prog("sh", &["-c".into(), command.into()], timeout_secs).await
 }
 
+// ── GUI input (ydotool) ─────────────────────────────────────
+// Pointer and keyboard injection go through ydotool, which talks
+// to the ydotoold daemon (a system service owning /dev/uinput).
+// When the daemon is not running, ydotool's own error says so;
+// run_ydotool appends the fix so the failure is actionable.
+
+async fn run_ydotool(args: &[&str]) -> Value {
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let out = run_prog("ydotool", &argv, 30).await;
+    if out.code == Some(0) {
+        return text_result("ok".to_string(), false);
+    }
+    let mut msg = if out.stderr.trim().is_empty() {
+        format!("ydotool failed (exit {:?})", out.code)
+    } else {
+        out.stderr.trim().to_string()
+    };
+    if msg.contains("socket") || msg.contains("failed to spawn") {
+        msg.push_str(
+            "\nHint: GUI input needs the ydotool package installed and its service running: systemctl enable --now ydotool",
+        );
+    }
+    text_result(msg, true)
+}
+
+fn arg_i64(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(|v| v.as_i64())
+}
+
+/// evdev keycode for a key name — ydotool's `key` takes raw
+/// keycodes only, so Flux maps the common names. Letters, digits,
+/// function keys, navigation, and modifiers.
+fn keycode(name: &str) -> Option<u32> {
+    let code = match name.to_ascii_lowercase().as_str() {
+        "esc" | "escape" => 1,
+        "backspace" => 14,
+        "tab" => 15,
+        "enter" | "return" => 28,
+        "ctrl" | "control" => 29,
+        "shift" => 42,
+        "alt" => 56,
+        "space" => 57,
+        "capslock" => 58,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        "home" => 102,
+        "up" => 103,
+        "pageup" => 104,
+        "left" => 105,
+        "right" => 106,
+        "end" => 107,
+        "down" => 108,
+        "pagedown" => 109,
+        "insert" => 110,
+        "delete" | "del" => 111,
+        "meta" | "super" | "win" => 125,
+        "a" => 30,
+        "b" => 48,
+        "c" => 46,
+        "d" => 32,
+        "e" => 18,
+        "f" => 33,
+        "g" => 34,
+        "h" => 35,
+        "i" => 23,
+        "j" => 36,
+        "k" => 37,
+        "l" => 38,
+        "m" => 50,
+        "n" => 49,
+        "o" => 24,
+        "p" => 25,
+        "q" => 16,
+        "r" => 19,
+        "s" => 31,
+        "t" => 20,
+        "u" => 22,
+        "v" => 47,
+        "w" => 17,
+        "x" => 45,
+        "y" => 21,
+        "z" => 44,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        "7" => 8,
+        "8" => 9,
+        "9" => 10,
+        "0" => 11,
+        "-" => 12,
+        "=" => 13,
+        "[" => 26,
+        "]" => 27,
+        ";" => 39,
+        "'" => 40,
+        "`" => 41,
+        "\\" => 43,
+        "," => 51,
+        "." => 52,
+        "/" => 53,
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// Build the ydotool `key` argument list for a combo like
+/// "ctrl+c" or a single key like "enter": keys down in order,
+/// then up in reverse order.
+fn key_sequence(combo: &str) -> Result<Vec<String>, String> {
+    let parts: Vec<&str> = combo.split('+').map(|p| p.trim()).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("bad key combo: {combo:?}"));
+    }
+    let mut codes = Vec::new();
+    for part in &parts {
+        match keycode(part) {
+            Some(c) => codes.push(c),
+            None => {
+                return Err(format!(
+                    "unknown key {part:?} — use enter, esc, tab, space, backspace, delete, home/end, pageup/pagedown, up/down/left/right, f1-f12, a-z, 0-9, or combos like ctrl+c"
+                ))
+            }
+        }
+    }
+    let mut seq: Vec<String> = codes.iter().map(|c| format!("{c}:1")).collect();
+    seq.extend(codes.iter().rev().map(|c| format!("{c}:0")));
+    Ok(seq)
+}
+
 fn cmd_result(out: CmdOut) -> Value {
     let mut text = String::new();
     if out.timed_out {
@@ -638,6 +780,58 @@ fn tool_list() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "pointer_move",
+            "description": "Move the mouse pointer to absolute screen coordinates (ydotool). (0,0) is the top-left of the display layout. Pair with screenshot to aim at GUI elements.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" }
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "name": "pointer_move_relative",
+            "description": "Move the mouse pointer by a relative offset in pixels (ydotool). Negative values move left/up.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dx": { "type": "integer" },
+                    "dy": { "type": "integer" }
+                },
+                "required": ["dx", "dy"]
+            }
+        },
+        {
+            "name": "pointer_click",
+            "description": "Click a mouse button at the current pointer position (ydotool). Button is left (default), right, or middle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] }
+                }
+            }
+        },
+        {
+            "name": "type_text",
+            "description": "Type a string of text as keyboard input (ydotool), into whatever window currently has focus.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "key_press",
+            "description": "Press a key or key combination (ydotool): a name like enter, esc, tab, space, backspace, delete, up, f5, or a combo like ctrl+c, alt+f4, ctrl+shift+t.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"]
+            }
+        },
+        {
             "name": "system_info",
             "description": "Basic facts about this machine: hostname, OS, kernel, uptime, user, and bootc image summary.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -829,6 +1023,64 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
                 false,
             )
         }
+        "pointer_move" => match (arg_i64(args, "x"), arg_i64(args, "y")) {
+            (Some(x), Some(y)) => {
+                run_ydotool(&[
+                    "mousemove",
+                    "--absolute",
+                    "-x",
+                    &x.to_string(),
+                    "-y",
+                    &y.to_string(),
+                ])
+                .await
+            }
+            _ => text_result("pointer_move needs integer x and y".to_string(), true),
+        },
+        "pointer_move_relative" => match (arg_i64(args, "dx"), arg_i64(args, "dy")) {
+            (Some(dx), Some(dy)) => {
+                run_ydotool(&["mousemove", "-x", &dx.to_string(), "-y", &dy.to_string()]).await
+            }
+            _ => text_result(
+                "pointer_move_relative needs integer dx and dy".to_string(),
+                true,
+            ),
+        },
+        "pointer_click" => {
+            let button = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
+            match button {
+                "left" | "right" | "middle" => {
+                    let code = match button {
+                        "left" => "0xC0",
+                        "right" => "0xC1",
+                        _ => "0xC2",
+                    };
+                    run_ydotool(&["click", code]).await
+                }
+                other => text_result(
+                    format!("unknown button {other:?} — use left, right, or middle"),
+                    true,
+                ),
+            }
+        }
+        "type_text" => match arg_str(args, "text") {
+            Ok(text) => run_ydotool(&["type", "--", &text]).await,
+            Err(e) => text_result(e, true),
+        },
+        "key_press" => match arg_str(args, "key") {
+            Ok(key) => match key_sequence(&key) {
+                Ok(seq) => {
+                    let mut argv: Vec<&str> = vec!["key"];
+                    argv.extend(seq.iter().map(|s| s.as_str()));
+                    run_ydotool(&argv).await
+                }
+                Err(e) => text_result(e, true),
+            },
+            Err(e) => text_result(e, true),
+        },
         _ => text_result(format!("unknown tool: {name}"), true),
     }
 }
