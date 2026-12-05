@@ -96,10 +96,106 @@ fn parse_trusted_peers(raw: &str) -> Vec<IpAddr> {
 // shell out to the user's own `tailscale` CLI (FLUX_TAILSCALE_CLI
 // overrides the binary, mainly for tests).
 
+/// A bundled Tailscale binary shipped with this Flux install, if
+/// present: next to the flux executable (release tarball layout)
+/// or in ../libexec (Homebrew layout).
+fn bundled_tailscale(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for cand in [dir.join(name), dir.join("../libexec").join(name)] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Which tailscale CLI to use: an explicit FLUX_TAILSCALE_CLI
+/// wins, then a system install on PATH, then the copy bundled
+/// with Flux (release downloads ship one, so a standalone install
+/// has Tailscale even on a machine that never had it).
 fn tailscale_cli() -> PathBuf {
-    std::env::var("FLUX_TAILSCALE_CLI")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("tailscale"))
+    if let Ok(p) = std::env::var("FLUX_TAILSCALE_CLI") {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = on_path("tailscale") {
+        return p;
+    }
+    if let Some(p) = bundled_tailscale("tailscale") {
+        return p;
+    }
+    PathBuf::from("tailscale")
+}
+
+/// Is there a system Tailscale install (as opposed to only the
+/// copy bundled with Flux)? Decides whether first-run daemon
+/// provisioning is appropriate: a machine with its own Tailscale
+/// keeps it, untouched.
+fn system_tailscale_installed() -> bool {
+    on_path("tailscale").is_some()
+        || Path::new("/usr/lib/systemd/system/tailscaled.service").exists()
+        || Path::new("/etc/systemd/system/tailscaled.service").exists()
+        || Path::new("/usr/sbin/tailscaled").exists()
+        || Path::new("/usr/bin/tailscaled").exists()
+}
+
+/// First-run setup for the bundled Tailscale: install a systemd
+/// unit for the bundled tailscaled and start it, in one pkexec
+/// step (polkit asks on the desktop, like every other elevation
+/// in Flux). State lands in the standard /var/lib/tailscale, so
+/// a later real Tailscale package install adopts the same login.
+fn provision_bundled_tailscale() -> Result<(), String> {
+    let daemon = bundled_tailscale("tailscaled")
+        .ok_or_else(|| "no bundled tailscaled in this install".to_string())?;
+    let daemon = daemon.canonicalize().unwrap_or(daemon);
+    let unit = format!(
+        "[Unit]\nDescription=Tailscale daemon (bundled with Flux)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={}\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target\n",
+        daemon.display()
+    );
+    let tmp_unit = std::env::temp_dir().join("tailscaled-flux.service");
+    std::fs::write(&tmp_unit, &unit)
+        .map_err(|e| format!("cannot stage the tailscaled unit: {e}"))?;
+    eprintln!("flux: setting up the bundled Tailscale daemon — approve the admin prompt…");
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "Flux",
+            "Tailscale setup",
+            "Flux is installing its bundled Tailscale daemon — approve the admin prompt.",
+        ])
+        .status();
+    let script = format!(
+        "set -e; install -m 0644 {} /etc/systemd/system/tailscaled-flux.service; systemctl daemon-reload; systemctl enable --now tailscaled-flux",
+        tmp_unit.display()
+    );
+    let out = std::process::Command::new("pkexec")
+        .args(["sh", "-c", &script])
+        .output()
+        .map_err(|e| format!("cannot run pkexec: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the Tailscale setup step failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    for _ in 0..20 {
+        if tailscale_backend_state().is_some() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err("tailscaled-flux was installed but the daemon did not come up".to_string())
 }
 
 fn run_tailscale(args: &[&str]) -> Result<String, String> {
@@ -1233,6 +1329,19 @@ async fn main() {
         || bind_raw.starts_with("tailscale:")
         || trust_raw.contains("name:");
     if needs_tailscale {
+        // Standalone first run on a machine with no Tailscale of
+        // its own: set up the daemon bundled with Flux, so the
+        // login flow below has something to talk to. A machine
+        // with a system Tailscale install is left alone.
+        if tailscale_backend_state().is_none() && !system_tailscale_installed() {
+            if bundled_tailscale("tailscaled").is_some() {
+                eprintln!("flux: no Tailscale install found — using the bundled Tailscale…");
+                if let Err(e) = provision_bundled_tailscale() {
+                    eprintln!("flux: bundled Tailscale setup failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Err(e) = ensure_tailscale_up(&state_dir) {
             eprintln!("flux: {e}");
             eprintln!("flux: log in with `tailscale up` (or `sudo tailscale up`), then restart Flux.");

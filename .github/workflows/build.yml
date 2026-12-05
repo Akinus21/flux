@@ -102,20 +102,37 @@ jobs:
             exit 1
           fi
 
-          SHA256=$(sha256sum "$BINARY" | awk '{print $1}')
-          SIZE=$(stat -c%s "$BINARY")
-          echo "Binary size: $SIZE bytes"
+          # Bundle the official Tailscale binaries (pinned version,
+          # pinned sha256) so a standalone download includes
+          # Tailscale: Flux sets it up on first run when the machine
+          # has none of its own.
+          TS_VERSION="1.106.4"
+          TS_SHA256="b2ed0c7b6109669d690ceef57e9112a0fc24f45c5cafacdc2ae999a91d1050f1"
+          curl -fsSL -o ts.tgz "https://pkgs.tailscale.com/stable/tailscale_${TS_VERSION}_amd64.tgz"
+          echo "${TS_SHA256}  ts.tgz" | sha256sum -c -
+          mkdir -p dist
+          cp "$BINARY" dist/flux
+          tar xzf ts.tgz -C dist --strip-components=1 \
+            "tailscale_${TS_VERSION}_amd64/tailscale" \
+            "tailscale_${TS_VERSION}_amd64/tailscaled"
+          chmod +x dist/flux dist/tailscale dist/tailscaled
+          ASSET="flux-linux-x86_64.tar.gz"
+          tar czf "$ASSET" -C dist flux tailscale tailscaled
+
+          SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
+          SIZE=$(stat -c%s "$ASSET")
+          echo "Asset size: $SIZE bytes"
           echo "SHA256: $SHA256"
 
-          if [ "$SIZE" -lt 100000 ]; then
-            echo "ERROR: Binary too small"
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "ERROR: Asset too small — bundling went wrong"
             exit 1
           fi
 
           git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
           git push origin "$NEW_TAG"
 
-          gh release create "$NEW_TAG" "$BINARY" --title "$NEW_TAG" --notes ""
+          gh release create "$NEW_TAG" "$ASSET" --title "$NEW_TAG" --notes ""
 
           echo "sha256=$SHA256" >> $GITHUB_OUTPUT
           echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
@@ -140,7 +157,7 @@ jobs:
 
           NEW_TAG="${{ steps.tag.outputs.new_tag }}"
           SHA256="${{ steps.release.outputs.sha256 }}"
-          BINARY_URL="https://github.com/Akinus21/flux/releases/download/${NEW_TAG}/flux"
+          BINARY_URL="https://github.com/Akinus21/flux/releases/download/${NEW_TAG}/flux-linux-x86_64.tar.gz"
 
           export FLUX_VERSION="${NEW_TAG#v}"
 

@@ -11,25 +11,31 @@ default in Niello OS.
 
 ## Quickstart
 
-You need [Tailscale](https://tailscale.com) — Flux is reached over
-your tailnet, never the public internet.
+Flux is reached over [Tailscale](https://tailscale.com) — your
+tailnet, never the public internet — and **Tailscale is bundled
+with Flux**, so there is nothing else to install. If the machine
+already has its own Tailscale, Flux uses that and leaves it
+alone; if not, Flux sets up its bundled copy on first run.
 
-1. Install Tailscale (the package — no login yet).
-2. Install Flux:
+1. Install Flux:
    - Homebrew: `brew install akinus21/tap/flux`, then
      `brew services start flux`
-   - Or download the release binary, put it on your PATH, copy
-     `flux.service` to `~/.config/systemd/user/`, adjust
-     `ExecStart` to the binary's path, and
-     `systemctl --user enable --now flux`
+   - Or download the release tarball (it contains `flux` plus the
+     `tailscale`/`tailscaled` binaries — keep them together), put
+     `flux` on your PATH, copy `flux.service` to
+     `~/.config/systemd/user/`, adjust `ExecStart` to the binary's
+     path, and `systemctl --user enable --now flux`
 
-   On first start Flux notices the machine is not on the tailnet
-   and runs the Tailscale login itself: approve the polkit prompt
-   if one appears, then open the login link Flux shows (desktop
+   On first start, if no Tailscale install exists, Flux installs
+   its bundled daemon as a system service (one polkit prompt) with
+   its state in `/var/lib/tailscale`, so a later real Tailscale
+   package install adopts the same login. Then Flux runs the
+   Tailscale login itself: approve the polkit prompt if one
+   appears, then open the login link Flux shows (desktop
    notification, service log, and
    `~/.local/state/flux/tailscale-login.txt`) and authorize the
    machine. Flux waits, then starts serving. Later starts skip
-   this — the login persists.
+   all of this — the login persists.
 3. Point your MCP client at
    `http://<this-machine>.<your-tailnet>.ts.net:8377/mcp` with
    header `Authorization: Bearer <token>`. The token is generated

@@ -7,14 +7,18 @@ class Flux < Formula
 
   def install
     bin.install "flux"
+    # Bundled Tailscale: Flux sets it up on first run when the
+    # machine has no Tailscale of its own.
+    libexec.install "tailscale", "tailscaled"
   end
 
   service do
     run [opt_bin/"flux"]
     keep_alive true
     # Standalone default: bind this machine's own Tailscale address,
-    # resolved at startup. Install Tailscale and run `tailscale up`
-    # before starting the service. See the README quickstart.
+    # resolved at startup. Tailscale is bundled — on first run Flux
+    # installs its daemon and starts the login flow. See the README
+    # quickstart.
     environment_variables FLUX_BIND: "tailscale"
     log_path var/"log/flux.log"
     error_log_path var/"log/flux.log"
@@ -22,5 +26,7 @@ class Flux < Formula
 
   test do
     assert_predicate bin/"flux", :executable?
+    assert_predicate libexec/"tailscale", :executable?
+    assert_predicate libexec/"tailscaled", :executable?
   end
 end

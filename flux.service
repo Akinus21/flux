@@ -1,6 +1,6 @@
 [Unit]
 Description=Flux — MCP server for AI administration of this desktop
-After=graphical-session.target tailscaled.service
+After=graphical-session.target tailscaled.service tailscaled-flux.service
 PartOf=graphical-session.target
 
 [Service]
