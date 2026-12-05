@@ -1,10 +1,19 @@
 [Unit]
 Description=Flux — MCP server for AI administration of this desktop
-After=graphical-session.target
+After=graphical-session.target tailscaled.service
 PartOf=graphical-session.target
 
 [Service]
 ExecStart=/usr/local/bin/flux
+# Standalone default: bind this machine's own Tailscale address,
+# resolved at startup. No hand-copied IPs. If Tailscale is not up
+# yet, Flux exits and the restart below retries until it is.
+Environment=FLUX_BIND=tailscale
+# Optional: accept one approved tailnet device in place of the
+# bearer token (the device your AI assistant runs on). The tailnet
+# authenticates that device; the token stays required for all
+# other peers.
+#Environment=FLUX_TRUST_PEER=name:muse
 Restart=on-failure
 RestartSec=3
 

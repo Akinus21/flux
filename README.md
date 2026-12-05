@@ -1,8 +1,36 @@
 # Flux
 
-An MCP server that lets an AI assistant administer a Niello OS desktop
-on behalf of its user. Ships by default in Niello and runs as a
-systemd **user** service — it never holds root.
+An MCP server that lets an AI assistant administer your Linux
+desktop on your behalf: run commands, manage services, read the
+journal, take screenshots, apply OS upgrades. It runs as a systemd
+**user** service and never holds root — anything elevated goes
+through polkit, so you approve it on your own desktop every time.
+
+Flux works standalone on any systemd Linux. It also ships by
+default in Niello OS.
+
+## Quickstart
+
+You need [Tailscale](https://tailscale.com) — Flux is reached over
+your tailnet, never the public internet.
+
+1. Join your tailnet: `sudo tailscale up`
+2. Install Flux:
+   - Homebrew: `brew install akinus21/tap/flux`, then
+     `brew services start flux`
+   - Or download the release binary, put it on your PATH, copy
+     `flux.service` to `~/.config/systemd/user/`, adjust
+     `ExecStart` to the binary's path, and
+     `systemctl --user enable --now flux`
+3. Point your MCP client at
+   `http://<this-machine>.<your-tailnet>.ts.net:8377/mcp` with
+   header `Authorization: Bearer <token>`. The token is generated
+   on first run into `~/.local/state/flux/token`.
+
+No addresses to copy: Flux resolves this machine's Tailscale IP
+itself at startup. If your MCP client cannot present the token
+(some connector tunnels cannot), see `FLUX_TRUST_PEER` in the
+security model below.
 
 ## Security model
 
@@ -10,14 +38,17 @@ systemd **user** service — it never holds root.
   `FLUX_TOKEN` env var, `~/.config/flux/token`, or one generated on
   first run into `~/.local/state/flux/token` (mode 0600). Treat the
   token like an SSH key.
-- **Binds to `127.0.0.1:8377` by default.** Set `FLUX_BIND` to a
-  Tailscale or LAN address to reach it from another machine. Never
-  bind it to a public interface.
+- **Binds to `127.0.0.1:8377` by default.** `FLUX_BIND=tailscale`
+  binds this machine's own Tailscale IPv4, resolved at startup (the
+  shipped service units and the Homebrew service use this). A
+  literal address also works. Never bind a public interface.
 - **Optional peer trust:** `FLUX_TRUST_PEER` takes a comma-separated
-  list of peer IPs accepted in place of the token. Intended for one
-  approved Tailscale device (the tailnet authenticates it); the
-  token stays required for every other peer. Leave it unset unless
-  a client genuinely cannot present the token.
+  list of peers accepted in place of the token — literal IPs, or
+  `name:<device>` to trust a tailnet device by name, resolved at
+  startup. Intended for one approved device (the tailnet
+  authenticates it); the token stays required for every other
+  peer. Leave it unset unless a client genuinely cannot present
+  the token.
 - **Elevation is always asked.** `run_elevated` and `bootc_upgrade`
   go through `pkexec`: polkit shows the authentication dialog on the
   user's own desktop and the command runs only if they approve.
@@ -49,7 +80,9 @@ FLUX_BIND=127.0.0.1:8377 ./target/release/flux
 # Health check: GET  http://127.0.0.1:8377/health
 ```
 
-In Niello it runs via the `flux.service` systemd user unit.
+The `flux.service` systemd user unit in this repo (and the
+Homebrew service) defaults to `FLUX_BIND=tailscale`. In Niello it
+is installed by the OS image.
 
 ## Connecting an MCP client
 

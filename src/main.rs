@@ -16,8 +16,11 @@
 //!   cannot carry the token across its Tailscale tunnel.
 //! - Every tool call is appended to an audit log at
 //!   ~/.local/state/flux/audit.log.
-//! - Binds to 127.0.0.1 by default (FLUX_BIND to change — intended for
-//!   a Tailscale/LAN address, never a public interface).
+//! - Binds to 127.0.0.1 by default. FLUX_BIND=tailscale binds this
+//!   machine's own Tailscale IPv4 instead, so a standalone install
+//!   needs no hand-copied addresses: install Flux, `tailscale up`,
+//!   start Flux. A literal address still works; never bind a public
+//!   interface.
 
 use axum::{
     body::Body,
@@ -52,15 +55,26 @@ struct AppState {
     state_dir: PathBuf,
 }
 
-/// Parse FLUX_TRUST_PEER: a comma-separated list of peer IPs accepted
-/// in place of the bearer token. Bad entries are ignored with a
-/// warning rather than failing startup.
+/// Parse FLUX_TRUST_PEER: a comma-separated list of peers accepted in
+/// place of the bearer token. Each entry is either a literal IP or
+/// `name:<device>`, resolved against the tailnet at startup (see
+/// resolve_peer_by_name). Bad or unresolvable entries are ignored
+/// with a warning rather than failing startup.
 fn parse_trusted_peers(raw: &str) -> Vec<IpAddr> {
     raw.split(',')
         .filter_map(|part| {
             let part = part.trim();
             if part.is_empty() {
                 return None;
+            }
+            if let Some(name) = part.strip_prefix("name:") {
+                return match resolve_peer_by_name(name.trim()) {
+                    Ok(ip) => Some(ip),
+                    Err(e) => {
+                        eprintln!("flux: cannot trust peer {part}: {e}");
+                        None
+                    }
+                };
             }
             match part.parse::<IpAddr>() {
                 Ok(ip) => Some(ip),
@@ -71,6 +85,88 @@ fn parse_trusted_peers(raw: &str) -> Vec<IpAddr> {
             }
         })
         .collect()
+}
+
+// ── Tailscale resolution ─────────────────────────────────────
+// Flux's standalone setup story: install Flux, join a Tailscale
+// network, start Flux. FLUX_BIND=tailscale and FLUX_TRUST_PEER=
+// name:<device> remove every hand-copied IP from that flow. Both
+// shell out to the user's own `tailscale` CLI (FLUX_TAILSCALE_CLI
+// overrides the binary, mainly for tests).
+
+fn tailscale_cli() -> PathBuf {
+    std::env::var("FLUX_TAILSCALE_CLI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("tailscale"))
+}
+
+fn run_tailscale(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(tailscale_cli())
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run the tailscale CLI: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "tailscale {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// This machine's own Tailscale IPv4 address.
+fn own_tailscale_ip() -> Result<IpAddr, String> {
+    let out = run_tailscale(&["ip", "-4"])?;
+    out.lines()
+        .next()
+        .and_then(|line| line.trim().parse::<IpAddr>().ok())
+        .ok_or_else(|| "tailscale ip -4 returned no IPv4 address".to_string())
+}
+
+/// The current Tailscale IPv4 address of the tailnet device with the
+/// given hostname, from `tailscale status --json`.
+fn resolve_peer_by_name(name: &str) -> Result<IpAddr, String> {
+    let out = run_tailscale(&["status", "--json"])?;
+    let status: Value =
+        serde_json::from_str(&out).map_err(|e| format!("cannot parse tailscale status: {e}"))?;
+    let first_ip = |node: &Value| -> Option<IpAddr> {
+        node.get("TailscaleIPs")?
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .find(|ip| ip.is_ipv4())
+    };
+    if let Some(self_node) = status.get("Self") {
+        if self_node.get("HostName").and_then(|h| h.as_str()) == Some(name) {
+            if let Some(ip) = first_ip(self_node) {
+                return Ok(ip);
+            }
+        }
+    }
+    if let Some(peers) = status.get("Peer").and_then(|p| p.as_object()) {
+        for peer in peers.values() {
+            if peer.get("HostName").and_then(|h| h.as_str()) == Some(name) {
+                if let Some(ip) = first_ip(peer) {
+                    return Ok(ip);
+                }
+            }
+        }
+    }
+    Err(format!("no tailnet device named {name}"))
+}
+
+/// Resolve the FLUX_BIND value. `tailscale` (or `tailscale:<port>`)
+/// binds this machine's own Tailscale IPv4; anything else is used
+/// literally.
+fn resolve_bind(raw: &str) -> Result<String, String> {
+    if raw == "tailscale" || raw.starts_with("tailscale:") {
+        let port = raw.strip_prefix("tailscale:").unwrap_or("8377");
+        let ip = own_tailscale_ip()?;
+        return Ok(format!("{ip}:{port}"));
+    }
+    Ok(raw.to_string())
 }
 
 // ── small helpers ────────────────────────────────────────────
@@ -769,7 +865,15 @@ async fn main() {
     let state_dir = home.join(".local/state/flux");
     let _ = std::fs::create_dir_all(&state_dir);
     let token = resolve_token(&home, &state_dir);
-    let bind = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
+    let bind_raw = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
+    let bind = match resolve_bind(&bind_raw) {
+        Ok(bind) => bind,
+        Err(e) => {
+            eprintln!("flux: cannot resolve FLUX_BIND={bind_raw}: {e}");
+            eprintln!("flux: is Tailscale up? Run `tailscale up` first, or set FLUX_BIND to a literal address.");
+            std::process::exit(1);
+        }
+    };
     let trusted_peers = std::env::var("FLUX_TRUST_PEER")
         .map(|raw| parse_trusted_peers(&raw))
         .unwrap_or_default();
