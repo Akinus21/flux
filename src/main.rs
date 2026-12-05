@@ -1,0 +1,752 @@
+//! Flux — an MCP server that lets an AI assistant administer a Niello OS
+//! desktop on behalf of its user.
+//!
+//! Design rules:
+//! - Runs as a systemd *user* service. It never holds root.
+//! - Anything elevated goes through polkit (`pkexec`), so the user is
+//!   asked on their own desktop, by the OS, every time.
+//! - Bearer-token auth on every MCP request. The token lives in
+//!   ~/.config/flux/token (or FLUX_TOKEN), and is generated on first
+//!   run into ~/.local/state/flux/token if none is configured.
+//! - Every tool call is appended to an audit log at
+//!   ~/.local/state/flux/audit.log.
+//! - Binds to 127.0.0.1 by default (FLUX_BIND to change — intended for
+//!   a Tailscale/LAN address, never a public interface).
+
+use axum::{
+    body::Body,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::Response,
+    routing::{get, post},
+    Router,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+const PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_OUTPUT: usize = 64_000;
+
+#[derive(Clone)]
+struct AppState {
+    token: String,
+    home: PathBuf,
+    state_dir: PathBuf,
+}
+
+// ── small helpers ────────────────────────────────────────────
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn generate_token() -> String {
+    // 32 bytes from the kernel CSPRNG, hex-encoded.
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    }
+    hex(&buf)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Resolve the bearer token: FLUX_TOKEN env, then ~/.config/flux/token,
+/// then generate one into ~/.local/state/flux/token (mode 0600).
+fn resolve_token(home: &Path, state_dir: &Path) -> String {
+    if let Ok(t) = std::env::var("FLUX_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let config_token = home.join(".config/flux/token");
+    if let Ok(t) = std::fs::read_to_string(&config_token) {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let state_token = state_dir.join("token");
+    if let Ok(t) = std::fs::read_to_string(&state_token) {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let t = generate_token();
+    let _ = std::fs::create_dir_all(state_dir);
+    if std::fs::write(&state_token, format!("{t}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&state_token, std::fs::Permissions::from_mode(0o600));
+        }
+        eprintln!("flux: generated a new access token at {}", state_token.display());
+    }
+    t
+}
+
+async fn audit(state: &AppState, tool: &str, args: &Value) {
+    let line = json!({
+        "ts": now_unix(),
+        "tool": tool,
+        "args": args,
+    })
+    .to_string()
+        + "\n";
+    let path = state.state_dir.join("audit.log");
+    if let Ok(mut f) = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .await
+    {
+        let _ = f.write_all(line.as_bytes()).await;
+    }
+}
+
+fn truncate(mut s: String, limit: usize) -> String {
+    if s.len() > limit {
+        s.truncate(limit);
+        s.push_str("\n…[truncated]");
+    }
+    s
+}
+
+struct CmdOut {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+/// Run a program directly (no shell), capturing output with a timeout.
+async fn run_prog(prog: &str, args: &[String], timeout_secs: u64) -> CmdOut {
+    let child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            return CmdOut {
+                code: None,
+                stdout: String::new(),
+                stderr: format!("failed to spawn {prog}: {e}"),
+                timed_out: false,
+            }
+        }
+    };
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let (status, timed_out) =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+            Ok(Ok(s)) => (Some(s), false),
+            Ok(Err(e)) => {
+                return CmdOut {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: format!("wait failed: {e}"),
+                    timed_out: false,
+                }
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                (None, true)
+            }
+        };
+    let stdout = out_task.await.unwrap_or_default();
+    let stderr = err_task.await.unwrap_or_default();
+    CmdOut {
+        code: status.and_then(|s| s.code()),
+        stdout: truncate(String::from_utf8_lossy(&stdout).into_owned(), MAX_OUTPUT),
+        stderr: truncate(String::from_utf8_lossy(&stderr).into_owned(), MAX_OUTPUT),
+        timed_out,
+    }
+}
+
+/// Run a shell command line via `sh -c`.
+async fn run_shell(command: &str, timeout_secs: u64) -> CmdOut {
+    run_prog("sh", &["-c".into(), command.into()], timeout_secs).await
+}
+
+fn cmd_result(out: CmdOut) -> Value {
+    let mut text = String::new();
+    if out.timed_out {
+        text.push_str("[timed out]\n");
+    }
+    text.push_str(&out.stdout);
+    if !out.stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&out.stderr);
+    }
+    if text.is_empty() {
+        text = format!("(no output, exit code {:?})", out.code);
+    }
+    let is_error = out.timed_out || out.code != Some(0);
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+fn text_result(text: String, is_error: bool) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+/// Canonicalise `path` and require it to live under the user's home.
+/// Handles not-yet-created files/dirs (write_file creates parents
+/// afterwards): canonicalise the nearest existing ancestor, then
+/// re-attach the remaining components, resolving `.`/`..` lexically
+/// so a `..` in the new tail can't climb out of home.
+fn path_in_home(home: &Path, path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path);
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        home.join(p)
+    };
+    let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+
+    // Existing path: canonicalise resolves everything, symlinks too.
+    if let Ok(c) = abs.canonicalize() {
+        return if c.starts_with(&home_canon) {
+            Ok(c)
+        } else {
+            Err(format!(
+                "refused: {} is outside the home directory",
+                c.display()
+            ))
+        };
+    }
+
+    // Walk up to the nearest existing ancestor.
+    let mut ancestor = abs.as_path();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let canon_ancestor = loop {
+        match ancestor.canonicalize() {
+            Ok(c) => break c,
+            Err(_) => match ancestor.file_name() {
+                Some(name) => {
+                    rest.push(name.to_os_string());
+                    ancestor = ancestor.parent().ok_or("cannot resolve path")?;
+                }
+                None => return Err(format!("cannot resolve path {}", abs.display())),
+            },
+        }
+    };
+    if !canon_ancestor.starts_with(&home_canon) {
+        return Err(format!(
+            "refused: {} is outside the home directory",
+            canon_ancestor.display()
+        ));
+    }
+    let mut out = canon_ancestor;
+    for part in rest.iter().rev() {
+        let s = part.to_string_lossy();
+        if s == "." {
+            continue;
+        } else if s == ".." {
+            if out == home_canon || !out.pop() {
+                return Err("refused: path climbs out of the home directory".into());
+            }
+        } else {
+            out.push(part);
+        }
+    }
+    if out.starts_with(&home_canon) {
+        Ok(out)
+    } else {
+        Err(format!(
+            "refused: {} is outside the home directory",
+            out.display()
+        ))
+    }
+}
+
+fn arg_str(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("missing required string argument: {key}"))
+}
+
+fn arg_u64(args: &Value, key: &str, default: u64) -> u64 {
+    args.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+// ── tools ────────────────────────────────────────────────────
+
+fn tool_list() -> Value {
+    json!([
+        {
+            "name": "run_command",
+            "description": "Run a shell command as the user (sh -c) and return its output. This is the general-purpose tool: anything the user can do from their own terminal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The shell command line to run" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60)" }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "run_elevated",
+            "description": "Run a shell command as root via pkexec. The user is ALWAYS asked: polkit shows an authentication dialog on their desktop and the command runs only if they approve. A denial or dismissed dialog comes back as an error.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The shell command line to run as root" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 300 — includes the time the user takes to answer the dialog)" }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "bootc_status",
+            "description": "Show bootc status for this system (current image, staged updates, rollback availability).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "bootc_upgrade",
+            "description": "Run `bootc upgrade` as root via pkexec (the user is asked on their desktop first). Downloads and stages the newest OS image; it takes effect on the next reboot. Long-running: default timeout 1200s.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 1200)" }
+                }
+            }
+        },
+        {
+            "name": "read_file",
+            "description": "Read a text file from the user's home directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "write_file",
+            "description": "Write a text file in the user's home directory (creating parent directories). Overwrites existing files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }
+        },
+        {
+            "name": "service_status",
+            "description": "Status of a systemd user service (systemctl --user status).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "unit": { "type": "string", "description": "Unit name, e.g. noctalia.service" } },
+                "required": ["unit"]
+            }
+        },
+        {
+            "name": "service_restart",
+            "description": "Restart a systemd user service (systemctl --user restart).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "unit": { "type": "string" } },
+                "required": ["unit"]
+            }
+        },
+        {
+            "name": "journal",
+            "description": "Read recent systemd user journal entries, optionally for one unit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "unit": { "type": "string", "description": "Optional unit name to filter by" },
+                    "lines": { "type": "integer", "description": "Number of lines (default 100)" }
+                }
+            }
+        },
+        {
+            "name": "screenshot",
+            "description": "Take a screenshot of the user's desktop (grim) and return it as an image, so you can see the current state of the screen.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "system_info",
+            "description": "Basic facts about this machine: hostname, OS, kernel, uptime, user, and bootc image summary.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
+    audit(state, name, args).await;
+    match name {
+        "run_command" => match arg_str(args, "command") {
+            Ok(cmd) => cmd_result(run_shell(&cmd, arg_u64(args, "timeout_secs", 60)).await),
+            Err(e) => text_result(e, true),
+        },
+        "run_elevated" => match arg_str(args, "command") {
+            Ok(cmd) => {
+                let out = run_prog(
+                    "pkexec",
+                    &["sh".into(), "-c".into(), cmd],
+                    arg_u64(args, "timeout_secs", 300),
+                )
+                .await;
+                cmd_result(out)
+            }
+            Err(e) => text_result(e, true),
+        },
+        "bootc_status" => {
+            let out = run_prog("bootc", &["status".into()], 60).await;
+            cmd_result(out)
+        }
+        "bootc_upgrade" => {
+            let out = run_prog(
+                "pkexec",
+                &["bootc".into(), "upgrade".into()],
+                arg_u64(args, "timeout_secs", 1200),
+            )
+            .await;
+            cmd_result(out)
+        }
+        "read_file" => match arg_str(args, "path").and_then(|p| path_in_home(&state.home, &p)) {
+            Ok(path) => match tokio::fs::read_to_string(&path).await {
+                Ok(content) => text_result(truncate(content, MAX_OUTPUT), false),
+                Err(e) => text_result(format!("read failed: {e}"), true),
+            },
+            Err(e) => text_result(e, true),
+        },
+        "write_file" => {
+            let res = (|| {
+                let p = arg_str(args, "path")?;
+                let content = arg_str(args, "content")?;
+                let path = path_in_home(&state.home, &p)?;
+                Ok((path, content))
+            })();
+            match res {
+                Ok((path, content)) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    match tokio::fs::write(&path, content).await {
+                        Ok(()) => text_result(format!("wrote {}", path.display()), false),
+                        Err(e) => text_result(format!("write failed: {e}"), true),
+                    }
+                }
+                Err(e) => text_result(e, true),
+            }
+        }
+        "service_status" => match arg_str(args, "unit") {
+            Ok(unit) => {
+                let out = run_prog(
+                    "systemctl",
+                    &[
+                        "--user".into(),
+                        "status".into(),
+                        "--no-pager".into(),
+                        unit,
+                    ],
+                    30,
+                )
+                .await;
+                // systemctl status exits non-zero for inactive units;
+                // the output is still the answer, so don't flag it.
+                let mut r = cmd_result(out);
+                r["isError"] = json!(false);
+                r
+            }
+            Err(e) => text_result(e, true),
+        },
+        "service_restart" => match arg_str(args, "unit") {
+            Ok(unit) => {
+                let out = run_prog(
+                    "systemctl",
+                    &["--user".into(), "restart".into(), unit],
+                    60,
+                )
+                .await;
+                cmd_result(out)
+            }
+            Err(e) => text_result(e, true),
+        },
+        "journal" => {
+            let lines = arg_u64(args, "lines", 100).to_string();
+            let mut a: Vec<String> = vec![
+                "--user".into(),
+                "--no-pager".into(),
+                "-n".into(),
+                lines,
+            ];
+            if let Some(u) = args.get("unit").and_then(|v| v.as_str()) {
+                a.push("-u".into());
+                a.push(u.to_string());
+            }
+            let out = run_prog("journalctl", &a, 30).await;
+            cmd_result(out)
+        }
+        "screenshot" => {
+            // grim writes the PNG to stdout when the output is "-".
+            let child = Command::new("grim")
+                .args(["-t", "png", "-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            match child {
+                Ok(mut child) => {
+                    let mut buf = Vec::new();
+                    let mut ok = false;
+                    if let Some(mut so) = child.stdout.take() {
+                        let read = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            so.read_to_end(&mut buf),
+                        )
+                        .await;
+                        ok = matches!(read, Ok(Ok(_)));
+                    }
+                    let _ = child.wait().await;
+                    if ok && !buf.is_empty() {
+                        json!({
+                            "content": [{
+                                "type": "image",
+                                "data": B64.encode(&buf),
+                                "mimeType": "image/png"
+                            }],
+                            "isError": false
+                        })
+                    } else {
+                        text_result(
+                            "screenshot failed: grim produced no image (is a Wayland session running?)"
+                                .into(),
+                            true,
+                        )
+                    }
+                }
+                Err(e) => text_result(format!("screenshot failed: cannot run grim: {e}"), true),
+            }
+        }
+        "system_info" => {
+            let hostname = run_prog("hostname", &[], 10).await.stdout.trim().to_string();
+            let kernel = run_prog("uname", &["-r".into()], 10)
+                .await
+                .stdout
+                .trim()
+                .to_string();
+            let uptime = run_prog("uptime", &["-p".into()], 10)
+                .await
+                .stdout
+                .trim()
+                .to_string();
+            let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+            let os = std::fs::read_to_string("/etc/os-release")
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.starts_with("PRETTY_NAME="))
+                .map(|l| {
+                    l.trim_start_matches("PRETTY_NAME=")
+                        .trim_matches('"')
+                        .to_string()
+                })
+                .unwrap_or_else(|| "unknown".into());
+            let bootc = run_prog("bootc", &["status".into()], 30).await;
+            let bootc_text = if bootc.code == Some(0) {
+                truncate(bootc.stdout, 4_000)
+            } else {
+                "(bootc status unavailable)".into()
+            };
+            text_result(
+                format!(
+                    "host: {hostname}\nuser: {user}\nos: {os}\nkernel: {kernel}\nuptime: {uptime}\n\nbootc status:\n{bootc_text}"
+                ),
+                false,
+            )
+        }
+        _ => text_result(format!("unknown tool: {name}"), true),
+    }
+}
+
+// ── HTTP / JSON-RPC ──────────────────────────────────────────
+
+fn json_response(status: StatusCode, value: &Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(value.to_string()))
+        .unwrap()
+}
+
+async fn handle_mcp(State(state): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    // Auth: every request needs the bearer token.
+    let auth_ok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| constant_time_eq(t.trim(), &state.token))
+        .unwrap_or(false);
+    if !auth_ok {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            &json!({ "error": "unauthorized" }),
+        );
+    }
+
+    let req: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                }),
+            );
+        }
+    };
+
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+    // Notifications have no id and expect no response body.
+    if id.is_null() || method.starts_with("notifications/") {
+        return Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    let result = match method {
+        "initialize" => {
+            let requested = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(PROTOCOL_VERSION);
+            json!({
+                "protocolVersion": requested,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "flux",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tool_list() }),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(json!({}));
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            call_tool(&state, name, &args).await
+        }
+        _ => {
+            return json_response(
+                StatusCode::OK,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("method not found: {method}") }
+                }),
+            );
+        }
+    };
+
+    json_response(
+        StatusCode::OK,
+        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+    )
+}
+
+async fn health() -> Response {
+    json_response(
+        StatusCode::OK,
+        &json!({ "status": "ok", "server": "flux", "version": env!("CARGO_PKG_VERSION") }),
+    )
+}
+
+#[tokio::main]
+async fn main() {
+    let home = home_dir();
+    let state_dir = home.join(".local/state/flux");
+    let _ = std::fs::create_dir_all(&state_dir);
+    let token = resolve_token(&home, &state_dir);
+    let bind = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
+
+    let state = Arc::new(AppState {
+        token,
+        home,
+        state_dir,
+    });
+
+    let app = Router::new()
+        .route("/mcp", post(handle_mcp))
+        .route("/health", get(health))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .unwrap_or_else(|e| panic!("flux: cannot bind {bind}: {e}"));
+    eprintln!("flux: listening on {bind} (MCP at /mcp)");
+    axum::serve(listener, app).await.expect("server error");
+}
