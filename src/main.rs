@@ -364,8 +364,19 @@ struct CmdOut {
 
 /// Run a program directly (no shell), capturing output with a timeout.
 async fn run_prog(prog: &str, args: &[String], timeout_secs: u64) -> CmdOut {
+    run_prog_env(prog, args, timeout_secs, &[]).await
+}
+
+/// run_prog with extra environment variables for the child.
+async fn run_prog_env(
+    prog: &str,
+    args: &[String],
+    timeout_secs: u64,
+    env: &[(&str, &str)],
+) -> CmdOut {
     let child = Command::new(prog)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -436,14 +447,28 @@ async fn run_shell(command: &str, timeout_secs: u64) -> CmdOut {
 
 async fn run_ydotool(args: &[&str]) -> Value {
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let out = run_prog("ydotool", &argv, 30).await;
+    // Pin the daemon socket: ydotool's default path follows
+    // XDG_RUNTIME_DIR, which differs between the root daemon and
+    // the user session, so an unpinned client looks in the wrong
+    // place. /tmp/.ydotool_socket is where the Niello image runs
+    // the daemon; an explicit YDOTOOL_SOCKET in Flux's own
+    // environment wins when set.
+    let socket = std::env::var("YDOTOOL_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/tmp/.ydotool_socket".to_string());
+    let out = run_prog_env("ydotool", &argv, 30, &[("YDOTOOL_SOCKET", &socket)]).await;
     if out.code == Some(0) {
         return text_result("ok".to_string(), false);
     }
-    let mut msg = if out.stderr.trim().is_empty() {
-        format!("ydotool failed (exit {:?})", out.code)
-    } else {
+    // ydotool prints its errors to stdout, not stderr — surface
+    // whichever stream has content.
+    let mut msg = if !out.stderr.trim().is_empty() {
         out.stderr.trim().to_string()
+    } else if !out.stdout.trim().is_empty() {
+        out.stdout.trim().to_string()
+    } else {
+        format!("ydotool failed (exit {:?})", out.code)
     };
     if msg.contains("socket") || msg.contains("failed to spawn") {
         msg.push_str(

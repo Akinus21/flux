@@ -87,10 +87,14 @@ security model below.
 | `type_text` / `key_press` | Type text, press keys and combos like `ctrl+c` (ydotool) |
 
 The input tools need the `ydotool` package and its daemon:
-`systemctl enable --now ydotool` (the daemon owns `/dev/uinput`;
-its socket must be reachable by your user — Niello ships it
-preconfigured). Without it, the tools return the daemon's error
-plus that hint.
+`systemctl enable --now ydotool` (the daemon owns `/dev/uinput`).
+Flux pins the client to the daemon socket at
+`/tmp/.ydotool_socket` (ydotool's own default follows
+`XDG_RUNTIME_DIR`, which differs between the root daemon and a
+user session) — run the daemon with
+`--socket-path=/tmp/.ydotool_socket --socket-perm=0666`, as the
+Niello image does, or set `YDOTOOL_SOCKET` in Flux's environment.
+Without the daemon, the tools return its error plus a hint.
 
 ## Running
 
