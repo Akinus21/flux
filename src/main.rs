@@ -588,7 +588,16 @@ async fn run_ydotool(args: &[&str]) -> Value {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/tmp/.ydotool_socket".to_string());
-    let out = run_prog_env("ydotool", &argv, 30, &[("YDOTOOL_SOCKET", &socket)]).await;
+    // Resolve by absolute path first, like pkexec: a Flux instance
+    // whose PATH lacks /usr/bin (service contexts vary) otherwise
+    // fails every GUI tool with a bare ENOENT even though ydotool
+    // is installed (hit live 2026-12-05).
+    let bin = ["/usr/bin/ydotool", "/usr/local/bin/ydotool"]
+        .iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .copied()
+        .unwrap_or("ydotool");
+    let out = run_prog_env(bin, &argv, 30, &[("YDOTOOL_SOCKET", &socket)]).await;
     if out.code == Some(0) {
         return text_result("ok".to_string(), false);
     }
