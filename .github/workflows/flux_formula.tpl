@@ -6,7 +6,7 @@ class Flux < Formula
   sha256 "{{SHA256}}"
 
   def install
-    bin.install "flux"
+    bin.install "flux", "flux-tray"
     # Bundled Tailscale: Flux sets it up on first run when the
     # machine has no Tailscale of its own.
     libexec.install "tailscale", "tailscaled"
@@ -26,6 +26,7 @@ class Flux < Formula
 
   test do
     assert_predicate bin/"flux", :executable?
+    assert_predicate bin/"flux-tray", :executable?
     assert_predicate libexec/"tailscale", :executable?
     assert_predicate libexec/"tailscaled", :executable?
   end

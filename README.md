@@ -115,6 +115,20 @@ The `flux.service` systemd user unit in this repo (and the
 Homebrew service) defaults to `FLUX_BIND=tailscale`. In Niello it
 is installed by the OS image.
 
+## Tray companion
+
+`flux-tray` (built alongside `flux`, installed by the same Homebrew
+formula) is a StatusNotifierItem tray icon for the desktop session.
+It polls every 5 seconds and shows a Niello disc whose center dot
+is lime when Flux is running and Tailscale is connected, amber
+when only one is up, and gray-red when both are down or tailscaled
+is stopped. The menu shows both states and offers start/stop/
+restart for Flux, connect/disconnect and daemon restart for
+Tailscale (via the system pkexec), copying the tailnet address,
+and opening the Flux log. Run it from `flux-tray.service` or any
+session autostart; it stays up without a tray watcher and
+registers when one appears.
+
 ## Connecting an MCP client
 
 Point the client at `http://<host>:8377/mcp` (streamable HTTP,

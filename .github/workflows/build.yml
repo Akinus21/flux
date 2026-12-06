@@ -55,6 +55,11 @@ jobs:
             echo "ERROR: Binary too small ($SIZE bytes)"
             exit 1
           fi
+          TRAY="target/release/flux-tray"
+          if [ ! -f "$TRAY" ]; then
+            echo "ERROR: flux-tray binary not found"
+            exit 1
+          fi
           echo "Build successful!"
 
       - name: Upload artifact
@@ -62,7 +67,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: flux-release
-          path: target/release/flux
+          path: |
+            target/release/flux
+            target/release/flux-tray
           if-no-files-found: error
           retention-days: 5
 
@@ -112,12 +119,13 @@ jobs:
           echo "${TS_SHA256}  ts.tgz" | sha256sum -c -
           mkdir -p dist
           cp "$BINARY" dist/flux
+          cp "target/release/flux-tray" dist/flux-tray
           tar xzf ts.tgz -C dist --strip-components=1 \
             "tailscale_${TS_VERSION}_amd64/tailscale" \
             "tailscale_${TS_VERSION}_amd64/tailscaled"
-          chmod +x dist/flux dist/tailscale dist/tailscaled
+          chmod +x dist/flux dist/flux-tray dist/tailscale dist/tailscaled
           ASSET="flux-linux-x86_64.tar.gz"
-          tar czf "$ASSET" -C dist flux tailscale tailscaled
+          tar czf "$ASSET" -C dist flux flux-tray tailscale tailscaled
 
           SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
           SIZE=$(stat -c%s "$ASSET")

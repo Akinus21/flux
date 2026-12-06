@@ -1,0 +1,12 @@
+[Unit]
+Description=Flux tray — status and controls for Flux and Tailscale
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/flux-tray
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
