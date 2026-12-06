@@ -179,7 +179,7 @@ fn provision_bundled_tailscale() -> Result<(), String> {
         "set -e; install -m 0644 {} /etc/systemd/system/tailscaled-flux.service; systemctl daemon-reload; systemctl enable --now tailscaled-flux",
         tmp_unit.display()
     );
-    let out = std::process::Command::new("pkexec")
+    let out = std::process::Command::new(pkexec_path()?)
         .args(["sh", "-c", &script])
         .output()
         .map_err(|e| format!("cannot run pkexec: {e}"))?;
@@ -323,7 +323,7 @@ fn ensure_tailscale_up(state_dir: &Path) -> Result<(), String> {
     let plain = vec![cli.clone(), "up".to_string()];
     if let Err(e) = tailscale_up_attempt(state_dir, &plain) {
         eprintln!("flux: plain `tailscale up` did not complete ({e}); retrying via pkexec…");
-        let elevated = vec!["pkexec".to_string(), cli, "up".to_string()];
+        let elevated = vec![pkexec_path()?.to_string(), cli, "up".to_string()];
         tailscale_up_attempt(state_dir, &elevated)?;
     }
     match tailscale_backend_state().as_deref() {
@@ -461,6 +461,41 @@ struct CmdOut {
 /// Run a program directly (no shell), capturing output with a timeout.
 async fn run_prog(prog: &str, args: &[String], timeout_secs: u64) -> CmdOut {
     run_prog_env(prog, args, timeout_secs, &[]).await
+}
+
+/// The system pkexec, by absolute path. Resolving "pkexec" through
+/// PATH is a trap: a Homebrew-installed polkit puts its own pkexec
+/// in the brew prefix, and that binary is not setuid root — when it
+/// shadows /usr/bin/pkexec (any Flux started from an interactive
+/// shell, where the brew prefix leads PATH), every elevation fails
+/// with "pkexec must be setuid root" even though the real pkexec is
+/// fine (hit live 2026-12-05). Pin the system paths and verify the
+/// setuid-root bit, so a failure says what is actually wrong.
+fn pkexec_path() -> Result<&'static str, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for cand in ["/usr/bin/pkexec", "/bin/pkexec"] {
+        if let Ok(md) = std::fs::metadata(cand) {
+            if md.uid() == 0 && md.permissions().mode() & 0o4000 != 0 {
+                return Ok(cand);
+            }
+        }
+    }
+    Err("no setuid-root pkexec found at /usr/bin/pkexec or /bin/pkexec — elevation unavailable"
+        .to_string())
+}
+
+/// Run a command as root via the system pkexec (polkit asks the
+/// user on their desktop). Shared by run_elevated and bootc_upgrade.
+async fn run_pkexec(args: &[String], timeout_secs: u64) -> CmdOut {
+    match pkexec_path() {
+        Ok(pk) => run_prog(pk, args, timeout_secs).await,
+        Err(e) => CmdOut {
+            code: None,
+            stdout: String::new(),
+            stderr: e,
+            timed_out: false,
+        },
+    }
 }
 
 /// run_prog with extra environment variables for the child.
@@ -969,8 +1004,7 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
         },
         "run_elevated" => match arg_str(args, "command") {
             Ok(cmd) => {
-                let out = run_prog(
-                    "pkexec",
+                let out = run_pkexec(
                     &["sh".into(), "-c".into(), cmd],
                     arg_u64(args, "timeout_secs", 300),
                 )
@@ -984,8 +1018,7 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
             cmd_result(out)
         }
         "bootc_upgrade" => {
-            let out = run_prog(
-                "pkexec",
+            let out = run_pkexec(
                 &["bootc".into(), "upgrade".into()],
                 arg_u64(args, "timeout_secs", 1200),
             )
