@@ -23,6 +23,21 @@
 //!   `tailscale up` flow itself when the machine is not yet on the
 //!   tailnet). A literal address still works; never bind a public
 //!   interface.
+//! - Tailscale is a Flux dependency, not a standalone service:
+//!   the daemon manages the connection (tsmanager) — adopting the
+//!   machine's own Tailscale install when there is one, using the
+//!   bundled copy otherwise — and keeps it up unless the user has
+//!   recorded intent "down" (`flux tailscale down`).
+//! - Local control: the daemon also listens on a Unix socket at
+//!   ~/.local/state/flux/control.sock (0600, same user), and the
+//!   `flux` binary doubles as its CLI (`flux status`,
+//!   `flux tailscale up|down|restart|status`) — so the tailnet
+//!   can be fixed from the machine's own terminal even when the
+//!   tailnet itself, and therefore MCP, is down.
+
+mod cli;
+mod control;
+mod tsmanager;
 
 use axum::{
     body::Body,
@@ -1000,6 +1015,21 @@ fn tool_list() -> Value {
             "name": "system_info",
             "description": "Basic facts about this machine: hostname, OS, kernel, uptime, user, and bootc image summary.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "tailscale_status",
+            "description": "Status of the Tailscale connection Flux manages: mode (adopted system install or bundled), daemon service state, backend state, online, DNS name, addresses, and the recorded intent (up/down).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "tailscale_up",
+            "description": "Bring the Tailscale connection up (records intent up). Starts tailscaled if needed; on a machine that has never logged in this runs the login flow — the user may need to approve a polkit dialog and open the login link on their desktop, so it can take a while.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "tailscale_down",
+            "description": "Take the Tailscale connection down and record intent down (the daemon will not bring it back up until tailscale_up). Acknowledge-first: this returns immediately and the connection drops about a second later — the caller usually arrives over the tailnet being severed. Bring it back with tailscale_up, or `flux tailscale up` on the machine.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -1244,6 +1274,46 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
             },
             Err(e) => text_result(e, true),
         },
+        "tailscale_status" => {
+            let sd = state.state_dir.clone();
+            let st = tokio::task::spawn_blocking(move || tsmanager::status(&sd))
+                .await
+                .unwrap_or_default();
+            text_result(
+                serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".to_string()),
+                false,
+            )
+        }
+        "tailscale_up" => {
+            let sd = state.state_dir.clone();
+            match tokio::task::spawn_blocking(move || tsmanager::up(&sd)).await {
+                Ok(Ok(st)) => text_result(
+                    format!(
+                        "tailscale is up\n{}",
+                        serde_json::to_string_pretty(&st).unwrap_or_default()
+                    ),
+                    false,
+                ),
+                Ok(Err(e)) => text_result(format!("tailscale up failed: {e}"), true),
+                Err(e) => text_result(format!("tailscale up task failed: {e}"), true),
+            }
+        }
+        "tailscale_down" => {
+            // Acknowledge first, act a breath later: the caller
+            // almost certainly arrived over the connection this
+            // severs, so the response must get out before the
+            // drop. The down itself runs detached.
+            let sd = state.state_dir.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let _ = tokio::task::spawn_blocking(move || tsmanager::down(&sd)).await;
+            });
+            text_result(
+                "tailscale is going down (intent recorded: down — the daemon will not bring it back up). This connection will drop. Bring it back with the tailscale_up tool once the tailnet is reachable again, or `flux tailscale up` on the machine itself."
+                    .to_string(),
+                false,
+            )
+        }
         _ => text_result(format!("unknown tool: {name}"), true),
     }
 }
@@ -1356,38 +1426,63 @@ async fn health() -> Response {
     )
 }
 
-#[tokio::main]
-async fn main() {
+/// Entry point. Bare `flux` (and `flux serve`) runs the server —
+/// the systemd/Homebrew services invoke it with no arguments and
+/// must see exactly the historical behavior. Anything else is a
+/// CLI command handled by the cli module.
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse(&argv) {
+        Ok(cli::Cli::Serve) => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(serve());
+        }
+        Ok(cmd) => std::process::exit(cli::run(cmd)),
+        Err(e) => {
+            eprintln!("flux: {e}\n\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn serve() {
     let home = home_dir();
     let state_dir = home.join(".local/state/flux");
     let _ = std::fs::create_dir_all(&state_dir);
     let token = resolve_token(&home, &state_dir);
     let bind_raw = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
     let trust_raw = std::env::var("FLUX_TRUST_PEER").unwrap_or_default();
-    // Anything that resolves through the tailnet first makes sure
-    // the tailnet is actually up, running the login flow on a fresh
-    // install.
+    // Flux owns the Tailscale connection (tsmanager): make sure
+    // it is up before anything resolves through the tailnet. A
+    // recorded intent of "down" wins — the user put it down on
+    // purpose, and the daemon does not fight them.
     let needs_tailscale = bind_raw == "tailscale"
         || bind_raw.starts_with("tailscale:")
         || trust_raw.contains("name:");
-    if needs_tailscale {
-        // Standalone first run on a machine with no Tailscale of
-        // its own: set up the daemon bundled with Flux, so the
-        // login flow below has something to talk to. A machine
-        // with a system Tailscale install is left alone.
-        if tailscale_backend_state().is_none() && !system_tailscale_installed() {
-            if bundled_tailscale("tailscaled").is_some() {
-                eprintln!("flux: no Tailscale install found — using the bundled Tailscale…");
-                if let Err(e) = provision_bundled_tailscale() {
-                    eprintln!("flux: bundled Tailscale setup failed: {e}");
+    if tsmanager::read_intent(&state_dir) == tsmanager::Intent::Down {
+        eprintln!(
+            "flux: tailscale intent is down (`flux tailscale down`) — leaving the connection alone"
+        );
+        if needs_tailscale {
+            eprintln!(
+                "flux: FLUX_BIND/FLUX_TRUST_PEER still reference the tailnet; run `flux tailscale up` to restore it"
+            );
+        }
+    } else {
+        // Interactive login at startup only when the bind/trust
+        // config actually needs the tailnet (the historical first
+        // -run flow); otherwise the ensure is best-effort and a
+        // backend waiting on login is noted, not blocking.
+        match tsmanager::ensure_up(&state_dir, needs_tailscale) {
+            Ok(_) => {}
+            Err(e) => {
+                if needs_tailscale {
+                    eprintln!("flux: {e}");
+                    eprintln!("flux: bring it up with `flux tailscale up`, then restart Flux.");
                     std::process::exit(1);
                 }
+                eprintln!("flux: warning: tailscale is not up: {e}");
             }
-        }
-        if let Err(e) = ensure_tailscale_up(&state_dir) {
-            eprintln!("flux: {e}");
-            eprintln!("flux: log in with `tailscale up` (or `sudo tailscale up`), then restart Flux.");
-            std::process::exit(1);
         }
     }
     let bind = match resolve_bind(&bind_raw) {
@@ -1413,6 +1508,10 @@ async fn main() {
         home,
         state_dir,
     });
+
+    // Local control socket — the CLI's path to the daemon, which
+    // keeps working when the tailnet (the MCP transport) is down.
+    tokio::spawn(control::serve(state.state_dir.clone()));
 
     let app = Router::new()
         .route("/mcp", post(handle_mcp))

@@ -12,10 +12,14 @@ default in Niello OS.
 ## Quickstart
 
 Flux is reached over [Tailscale](https://tailscale.com) — your
-tailnet, never the public internet — and **Tailscale is bundled
-with Flux**, so there is nothing else to install. If the machine
-already has its own Tailscale, Flux uses that and leaves it
-alone; if not, Flux sets up its bundled copy on first run.
+tailnet, never the public internet — and **Tailscale is a Flux
+dependency, managed by Flux**, so there is nothing else to
+install or babysit. If the machine already has its own Tailscale,
+Flux adopts and manages that install; if not, Flux sets up its
+bundled copy on first run. Either way the daemon keeps the
+connection up (see "Tailscale: a Flux dependency" below), and
+you drive it with `flux tailscale …` or the MCP tools, not by
+hand.
 
 1. Install Flux:
    - Homebrew: `brew install akinus21/tap/flux`, then
@@ -46,6 +50,55 @@ itself at startup. If your MCP client cannot present the token
 (some connector tunnels cannot), see `FLUX_TRUST_PEER` in the
 security model below.
 
+## Tailscale: a Flux dependency
+
+The daemon owns the connection. Concretely:
+
+- **Mode.** *Adopt*: a system Tailscale install exists — Flux
+  manages the system `tailscaled` service and CLI, and the
+  node's identity and addresses are untouched. *Bundled*: no
+  system install — Flux manages the binaries it ships and the
+  `tailscaled-flux` unit it provisions on first run.
+- **Startup.** The daemon ensures the connection is up: it
+  starts `tailscaled` if needed (via pkexec) and runs
+  `tailscale up` when the backend is stopped. The interactive
+  browser login flow only runs at startup when the bind/trust
+  configuration actually needs the tailnet; otherwise a backend
+  waiting on login is noted in the log and left for an explicit
+  `flux tailscale up`.
+- **Intent.** `tailscale down` (CLI, MCP, or tray) records
+  intent in `~/.local/state/flux/tailscale-intent`. While intent
+  is "down", the daemon will not bring the connection back up —
+  restarts leave it down until an explicit `up`. No file means
+  intent "up".
+- **Control paths.** The MCP tools `tailscale_status`,
+  `tailscale_up`, `tailscale_down`; the CLI below; and the tray,
+  which routes its Tailscale actions through the CLI. One
+  control plane, three front doors.
+
+## CLI
+
+Bare `flux` runs the server (that is how the services invoke
+it). The subcommands talk to the running daemon over its local
+control socket — they work when the tailnet, and therefore
+MCP, is down:
+
+```sh
+flux status               # daemon + tailscale status
+flux tailscale status     # tailscale status
+flux tailscale up         # bring it up (records intent up)
+flux tailscale down       # take it down (records intent down)
+flux tailscale restart    # restart the tailscaled daemon
+flux serve                # run the MCP server (explicit form)
+```
+
+`flux tailscale up` is the recovery path: if the daemon itself
+is not running, the CLI acts directly (starting `tailscaled`
+and running `tailscale up` itself, via pkexec where needed),
+so the connection can always be restored from a terminal on
+the machine. `down` and `restart` need the daemon and say so
+when it isn't running. Failures exit non-zero.
+
 ## Security model
 
 - **Bearer-token auth** on every MCP request. Token resolution order:
@@ -72,6 +125,11 @@ security model below.
   user's own desktop and the command runs only if they approve.
 - **Audit log:** every tool call is appended to
   `~/.local/state/flux/audit.log`.
+- **Local control socket:** `~/.local/state/flux/control.sock`
+  (mode 0600, same user only) accepts line-delimited JSON
+  commands from the `flux` CLI. It carries no token — the
+  filesystem permissions are the boundary, same as the token
+  file next to it.
 - File tools (`read_file`, `write_file`) are confined to the user's
   home directory.
 
@@ -91,6 +149,9 @@ security model below.
 | `pointer_move` / `pointer_move_relative` | Move the mouse pointer (ydotool) |
 | `pointer_click` | Click left / right / middle (ydotool) |
 | `type_text` / `key_press` | Type text, press keys and combos like `ctrl+c` (ydotool) |
+| `tailscale_status` | Managed-Tailscale state: mode, daemon, backend, addresses, intent |
+| `tailscale_up` | Bring the connection up (may prompt for login on first run) |
+| `tailscale_down` | Take the connection down; acknowledge-first, drops ~1s later |
 
 The input tools need the `ydotool` package and its daemon:
 `systemctl enable --now ydotool` (the daemon owns `/dev/uinput`).
@@ -123,11 +184,12 @@ It polls every 5 seconds and shows a Niello disc whose center dot
 is lime when Flux is running and Tailscale is connected, amber
 when only one is up, and gray-red when both are down or tailscaled
 is stopped. The menu shows both states and offers start/stop/
-restart for Flux, connect/disconnect and daemon restart for
-Tailscale (via the system pkexec), copying the tailnet address,
-and opening the Flux log. Run it from `flux-tray.service` or any
-session autostart; it stays up without a tray watcher and
-registers when one appears.
+restart for Flux (via systemctl — the daemon cannot start
+itself), connect/disconnect and restart for Tailscale (routed
+through the `flux` CLI, so they follow the daemon's intent
+bookkeeping), copying the tailnet address, and opening the Flux
+log. Run it from `flux-tray.service` or any session autostart; it
+stays up without a tray watcher and registers when one appears.
 
 ## Connecting an MCP client
 

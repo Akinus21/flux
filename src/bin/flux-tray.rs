@@ -10,9 +10,13 @@
 //!   * Flux:       `systemctl --user is-active <flux unit>`
 //!   * Tailscale:  `tailscale status --json` + `systemctl is-active tailscaled`
 //!
-//! Elevation (Tailscale up/down, tailscaled restart) goes through the
-//! system pkexec by absolute path, same as the flux server itself —
-//! a Homebrew polkit shadows PATH with a non-setuid pkexec.
+//! Tailscale actions go through the `flux` CLI (`flux tailscale
+//! up|down|restart`): the daemon owns the connection — it records
+//! intent, starts the daemon service, and elevates via the system
+//! pkexec itself — and the CLI still works when the daemon is
+//! down. The tray only reads status directly; it never drives
+//! tailscale behind the daemon's back. Flux start/stop stays with
+//! systemctl: the daemon cannot start itself.
 //!
 //! The icon is drawn in code (no image assets): a Niello disc —
 //! #6B3FA0 ring, #0C070D body — with a status dot: lime when Flux is
@@ -196,21 +200,6 @@ fn poll_status() -> Status {
 // Actions
 // ---------------------------------------------------------------------------
 
-/// The system pkexec, by absolute path — same fix as the flux server
-/// (v0.1.10): resolving "pkexec" through PATH can pick Homebrew's
-/// non-setuid copy, which can never elevate.
-fn pkexec_path() -> Option<&'static str> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    for cand in ["/usr/bin/pkexec", "/bin/pkexec"] {
-        if let Ok(md) = std::fs::metadata(cand) {
-            if md.uid() == 0 && md.permissions().mode() & 0o4000 != 0 {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
 /// Run a command on a detached thread, logging failures to stderr
 /// (the journal, under systemd). Never blocks the tray's event loop.
 fn spawn_cmd(desc: &str, prog: &str, args: &[&str]) {
@@ -229,13 +218,36 @@ fn spawn_cmd(desc: &str, prog: &str, args: &[&str]) {
     });
 }
 
-fn spawn_pkexec(desc: &str, args: &[&str]) {
-    match pkexec_path() {
-        Some(pk) => spawn_cmd(desc, pk, args),
-        None => eprintln!(
-            "flux-tray: {desc}: no setuid-root pkexec at /usr/bin/pkexec or /bin/pkexec"
-        ),
+/// The `flux` CLI: the binary installed next to this one (the
+/// Homebrew formula and the release tarball keep flux and
+/// flux-tray side by side), else `flux` on PATH.
+fn flux_cli() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = flux_cli_in(dir);
+            if sibling != std::path::PathBuf::from("flux") {
+                return sibling;
+            }
+        }
     }
+    std::path::PathBuf::from("flux")
+}
+
+/// Pure part of flux_cli(): the sibling path when a `flux` binary
+/// sits in `dir`, else the bare PATH name.
+fn flux_cli_in(dir: &std::path::Path) -> std::path::PathBuf {
+    let sibling = dir.join("flux");
+    if sibling.is_file() {
+        sibling
+    } else {
+        std::path::PathBuf::from("flux")
+    }
+}
+
+/// Run a `flux` CLI subcommand (detached, like spawn_cmd).
+fn spawn_flux_cli(desc: &str, args: &[&str]) {
+    let prog = flux_cli().to_string_lossy().into_owned();
+    spawn_cmd(desc, &prog, args);
 }
 
 fn copy_to_clipboard(text: &str) {
@@ -414,18 +426,21 @@ impl Tray for FluxTray {
             }
         }
 
-        // Tailscale controls.
+        // Tailscale controls — all through the flux CLI, which
+        // talks to the daemon (the connection's owner) over its
+        // control socket and falls back to acting directly when
+        // the daemon is down.
         if st.connected() || st.backend.as_deref() == Some("Running") {
             items.push(action_item("Disconnect Tailscale", |_| {
-                spawn_pkexec("tailscale down", &["tailscale", "down"]);
+                spawn_flux_cli("tailscale down", &["tailscale", "down"]);
             }));
         } else {
             items.push(action_item("Connect Tailscale", |_| {
-                spawn_pkexec("tailscale up", &["tailscale", "up"]);
+                spawn_flux_cli("tailscale up", &["tailscale", "up"]);
             }));
         }
-        items.push(action_item("Restart tailscaled", |_| {
-            spawn_pkexec("restart tailscaled", &["systemctl", "restart", "tailscaled"]);
+        items.push(action_item("Restart Tailscale", |_| {
+            spawn_flux_cli("restart tailscale", &["tailscale", "restart"]);
         }));
         items.push(MenuItem::Separator);
 
@@ -546,6 +561,19 @@ mod tests {
         assert_eq!(icon.data[idx + 2], 0xE0, "green");
         // Corner pixel: outside the disc, fully transparent.
         assert_eq!(icon.data[0], 0, "corner alpha");
+    }
+
+    #[test]
+    fn flux_cli_prefers_the_sibling_binary() {
+        let dir = std::env::temp_dir().join(format!("flux-tray-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No sibling yet → bare PATH name.
+        assert_eq!(flux_cli_in(&dir), std::path::PathBuf::from("flux"));
+        // Sibling installed → that exact path.
+        std::fs::write(dir.join("flux"), b"#!/bin/sh\n").unwrap();
+        assert_eq!(flux_cli_in(&dir), dir.join("flux"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
