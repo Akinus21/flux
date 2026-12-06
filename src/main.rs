@@ -1377,9 +1377,32 @@ async fn main() {
         .route("/health", get(health))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .unwrap_or_else(|e| panic!("flux: cannot bind {bind}: {e}"));
+    // Bind with patience: when the bind address is a Tailscale IP,
+    // tailscaled may not have assigned it yet if Flux starts first
+    // at boot. Panicking here crash-loops the service until systemd's
+    // start limit kills it for good (seen 2026-12-05: five panics in
+    // one second, Flux dead until a manual restart). Retry every 2s
+    // for up to 3 minutes; the address appears once tailscaled logs
+    // in. Other errors retry on the same schedule — a transient
+    // AddrInUse from a predecessor shutting down clears the same way.
+    let listener = {
+        let mut attempts = 0;
+        loop {
+            match tokio::net::TcpListener::bind(&bind).await {
+                Ok(listener) => break listener,
+                Err(e) => {
+                    attempts += 1;
+                    if attempts >= 90 {
+                        panic!("flux: cannot bind {bind} after {attempts} attempts: {e}");
+                    }
+                    if attempts == 1 {
+                        eprintln!("flux: cannot bind {bind} yet ({e}); retrying every 2s");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
+    };
     eprintln!("flux: listening on {bind} (MCP at /mcp)");
     axum::serve(
         listener,
