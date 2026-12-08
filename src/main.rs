@@ -165,11 +165,33 @@ fn system_tailscale_installed() -> bool {
         || Path::new("/usr/bin/tailscaled").exists()
 }
 
+/// The root shell script that installs the bundled-tailscaled
+/// unit. After the daemon is enabled it waits for the daemon's
+/// socket and grants the invoking user operator rights: without
+/// that grant, every later `tailscale up` from the user's own
+/// shell fails with "checkprefs access denied" (hit live
+/// 2026-12-07 on a headless server, where the grant existed
+/// nowhere and the first login needed a hand-run sudo command
+/// Flux never mentioned).
+fn provision_script(tmp_unit: &Path, cli: Option<&Path>, user: Option<&str>) -> String {
+    let mut script = format!(
+        "set -e; install -m 0644 {} /etc/systemd/system/tailscaled-flux.service; systemctl daemon-reload; systemctl enable --now tailscaled-flux",
+        tmp_unit.display()
+    );
+    if let (Some(cli), Some(user)) = (cli, user) {
+        script.push_str(&format!(
+            "; for i in $(seq 1 20); do [ -S /var/run/tailscale/tailscaled.sock ] && break; sleep 0.5; done; {} set --operator={user} || true",
+            cli.display()
+        ));
+    }
+    script
+}
+
 /// First-run setup for the bundled Tailscale: install a systemd
-/// unit for the bundled tailscaled and start it, in one pkexec
-/// step (polkit asks on the desktop, like every other elevation
-/// in Flux). State lands in the standard /var/lib/tailscale, so
-/// a later real Tailscale package install adopts the same login.
+/// unit for the bundled tailscaled and start it, in one elevated
+/// step (see elevator()). State lands in the standard
+/// /var/lib/tailscale, so a later real Tailscale package install
+/// adopts the same login.
 fn provision_bundled_tailscale() -> Result<(), String> {
     let daemon = bundled_tailscale("tailscaled")
         .ok_or_else(|| "no bundled tailscaled in this install".to_string())?;
@@ -190,14 +212,18 @@ fn provision_bundled_tailscale() -> Result<(), String> {
             "Flux is installing its bundled Tailscale daemon — approve the admin prompt.",
         ])
         .status();
-    let script = format!(
-        "set -e; install -m 0644 {} /etc/systemd/system/tailscaled-flux.service; systemctl daemon-reload; systemctl enable --now tailscaled-flux",
-        tmp_unit.display()
+    let cli = bundled_tailscale("tailscale");
+    let script = provision_script(
+        &tmp_unit,
+        cli.as_deref(),
+        current_username().as_deref(),
     );
-    let out = std::process::Command::new(pkexec_path()?)
+    let prefix = elevator()?;
+    let out = std::process::Command::new(&prefix[0])
+        .args(&prefix[1..])
         .args(["sh", "-c", &script])
         .output()
-        .map_err(|e| format!("cannot run pkexec: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", prefix[0]))?;
     if !out.status.success() {
         return Err(format!(
             "the Tailscale setup step failed: {}",
@@ -308,27 +334,35 @@ fn tailscale_up_attempt(state_dir: &Path, argv: &[String]) -> Result<(), String>
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", argv.join(" ")))?;
     let stderr = child.stderr.take().expect("stderr piped");
+    let mut seen: Vec<String> = Vec::new();
     for line in BufReader::new(stderr).lines() {
         let line = line.map_err(|e| format!("reading tailscale output: {e}"))?;
         eprintln!("flux: tailscale: {line}");
         if let Some(url) = line.split_whitespace().find(|w| w.starts_with("https://login.tailscale.com")) {
             surface_login_url(state_dir, url);
         }
+        seen.push(line);
     }
     let status = child.wait().map_err(|e| format!("tailscale up: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{} exited with {status}", argv.join(" ")))
+        // The stderr text IS the diagnosis (a checkprefs denial
+        // names its own remedy) — carry it in the error instead
+        // of reducing the failure to an exit status.
+        Err(format!(
+            "{} exited with {status}: {}",
+            argv.join(" "),
+            seen.join("; ")
+        ))
     }
 }
 
 /// Ensure the tailnet is up, starting the login flow when it is
 /// not. On a fresh install this is the one interactive step: Flux
-/// runs `tailscale up` (via pkexec when a plain run lacks the
-/// rights — polkit asks on the desktop, like every other elevation
-/// in Flux), surfaces the login URL, and waits for the user to
-/// authorize the machine in their browser.
+/// runs `tailscale up` (via the elevation prefix when a plain run
+/// lacks the rights), surfaces the login URL, and waits for the
+/// user to authorize the machine in their browser.
 fn ensure_tailscale_up(state_dir: &Path) -> Result<(), String> {
     if tailscale_backend_state().as_deref() == Some("Running") {
         return Ok(());
@@ -337,9 +371,25 @@ fn ensure_tailscale_up(state_dir: &Path) -> Result<(), String> {
     let cli = tailscale_cli().to_string_lossy().into_owned();
     let plain = vec![cli.clone(), "up".to_string()];
     if let Err(e) = tailscale_up_attempt(state_dir, &plain) {
-        eprintln!("flux: plain `tailscale up` did not complete ({e}); retrying via pkexec…");
-        let elevated = vec![pkexec_path()?.to_string(), cli, "up".to_string()];
-        tailscale_up_attempt(state_dir, &elevated)?;
+        eprintln!("flux: plain `tailscale up` did not complete ({e}); retrying elevated…");
+        let mut elevated = elevator()?;
+        elevated.push(cli);
+        elevated.push("up".to_string());
+        if let Err(e2) = tailscale_up_attempt(state_dir, &elevated) {
+            if e.contains("checkprefs access denied") || e2.contains("checkprefs access denied") {
+                // The daemon only lets its designated operator
+                // change prefs. Name the one command that fixes
+                // it — on the first headless install this exact
+                // wall cost a full manual detour (2026-12-07).
+                let user =
+                    current_username().unwrap_or_else(|| "<your-username>".to_string());
+                return Err(format!(
+                    "tailscaled will not let this user change its settings (checkprefs access denied). Grant operator rights once, by hand:  sudo {} set --operator={user}  — then run `flux tailscale up` again",
+                    tailscale_cli().display()
+                ));
+            }
+            return Err(e2);
+        }
     }
     match tailscale_backend_state().as_deref() {
         Some("Running") => Ok(()),
@@ -497,6 +547,85 @@ fn pkexec_path() -> Result<&'static str, String> {
     }
     Err("no setuid-root pkexec found at /usr/bin/pkexec or /bin/pkexec — elevation unavailable"
         .to_string())
+}
+
+/// The elevation command prefix for synchronous setup work: the
+/// system pkexec when it exists (polkit asks on the desktop), else
+/// sudo — the only elevation a headless box has. The first Flux
+/// install on a headless server (2026-12-07) had no pkexec at all
+/// and bundled-Tailscale provisioning died there even though sudo
+/// was right there. sudo runs interactively when stdin is a
+/// terminal (the CLI case: the user types their password) and with
+/// -n otherwise (the daemon case: fail fast with a clear error
+/// instead of hanging on a prompt nobody can answer). The MCP
+/// run_elevated tool deliberately does NOT use this: remote
+/// elevation stays polkit-only.
+fn elevator() -> Result<Vec<String>, String> {
+    use std::io::IsTerminal;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if let Ok(pk) = pkexec_path() {
+        return Ok(vec![pk.to_string()]);
+    }
+    for cand in ["/usr/bin/sudo", "/bin/sudo"] {
+        if let Ok(md) = std::fs::metadata(cand) {
+            if md.uid() == 0 && md.permissions().mode() & 0o4000 != 0 {
+                let mut v = vec![cand.to_string()];
+                if !std::io::stdin().is_terminal() {
+                    v.push("-n".to_string());
+                }
+                return Ok(v);
+            }
+        }
+    }
+    Err("no elevation available: neither a setuid-root pkexec nor sudo was found — install polkit or sudo, or run the step as root".to_string())
+}
+
+/// Run something as root, synchronously, through the elevation
+/// prefix (see elevator()). Shared by the Tailscale setup paths
+/// in main and tsmanager.
+fn elevator_run(args: &[&str]) -> Result<(), String> {
+    let prefix = elevator()?;
+    let out = std::process::Command::new(&prefix[0])
+        .args(&prefix[1..])
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", prefix[0]))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// The login name of the user running this process, from
+/// /proc/self/status's uid matched against /etc/passwd — no $USER
+/// trust (daemons inherit odd environments). None when it cannot
+/// be determined.
+fn current_username() -> Option<String> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let uid: u32 = status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    username_for_uid(&passwd, uid)
+}
+
+fn username_for_uid(passwd: &str, uid: u32) -> Option<String> {
+    passwd.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _password = parts.next()?;
+        let puid: u32 = parts.next()?.parse().ok()?;
+        (puid == uid).then(|| name.to_string())
+    })
 }
 
 /// Run a command as root via the system pkexec (polkit asks the
@@ -1456,9 +1585,8 @@ async fn serve() {
     // it is up before anything resolves through the tailnet. A
     // recorded intent of "down" wins — the user put it down on
     // purpose, and the daemon does not fight them.
-    let needs_tailscale = bind_raw == "tailscale"
-        || bind_raw.starts_with("tailscale:")
-        || trust_raw.contains("name:");
+    let tailscale_bind = bind_raw == "tailscale" || bind_raw.starts_with("tailscale:");
+    let needs_tailscale = tailscale_bind || trust_raw.contains("name:");
     if tsmanager::read_intent(&state_dir) == tsmanager::Intent::Down {
         eprintln!(
             "flux: tailscale intent is down (`flux tailscale down`) — leaving the connection alone"
@@ -1476,23 +1604,25 @@ async fn serve() {
         match tsmanager::ensure_up(&state_dir, needs_tailscale) {
             Ok(_) => {}
             Err(e) => {
-                if needs_tailscale {
-                    eprintln!("flux: {e}");
-                    eprintln!("flux: bring it up with `flux tailscale up`, then restart Flux.");
-                    std::process::exit(1);
-                }
+                // Never exit over this. The daemon is the thing
+                // that reports what is wrong (control socket +
+                // `flux tailscale status`), and for a tailscale
+                // bind the retry loop below keeps working at it
+                // while the user fixes the cause. Exiting here
+                // stranded fresh installs with no daemon running
+                // and nothing left to ask (2026-12-07).
                 eprintln!("flux: warning: tailscale is not up: {e}");
+                if needs_tailscale {
+                    eprintln!(
+                        "flux: run `flux tailscale up` to bring it up; Flux keeps retrying in the meantime"
+                    );
+                }
             }
         }
     }
-    let bind = match resolve_bind(&bind_raw) {
-        Ok(bind) => bind,
-        Err(e) => {
-            eprintln!("flux: cannot resolve FLUX_BIND={bind_raw}: {e}");
-            eprintln!("flux: is Tailscale up? Run `tailscale up` first, or set FLUX_BIND to a literal address.");
-            std::process::exit(1);
-        }
-    };
+    // The bind address is resolved in the bind step below: for a
+    // tailscale bind, resolution is part of the retry loop (the
+    // address does not exist until the tailnet login completes).
     let trusted_peers = parse_trusted_peers(&trust_raw);
     if !trusted_peers.is_empty() {
         let list: Vec<String> = trusted_peers.iter().map(|ip| ip.to_string()).collect();
@@ -1518,31 +1648,72 @@ async fn serve() {
         .route("/health", get(health))
         .with_state(state);
 
-    // Bind with patience: when the bind address is a Tailscale IP,
-    // tailscaled may not have assigned it yet if Flux starts first
-    // at boot. Panicking here crash-loops the service until systemd's
-    // start limit kills it for good (seen 2026-12-05: five panics in
-    // one second, Flux dead until a manual restart). Retry every 2s
-    // for up to 3 minutes; the address appears once tailscaled logs
-    // in. Other errors retry on the same schedule — a transient
-    // AddrInUse from a predecessor shutting down clears the same way.
-    let listener = {
-        let mut attempts = 0;
+    let (listener, bind) = if tailscale_bind {
+        // A tailscale bind names an address that exists only once
+        // the tailnet login completes — minutes on a first run
+        // (browser authorization), and longer when the user first
+        // has to fix something (install the daemon, grant operator
+        // rights). Giving up or dying here strands the install
+        // with no daemon left to ask what is wrong. Instead:
+        // resolve-and-retry forever, with backoff. The control
+        // socket spawned above is already serving, so
+        // `flux tailscale status` explains the wait and
+        // `flux tailscale up` ends it.
+        let mut delay = 2u64;
+        let mut tries = 0u64;
         loop {
-            match tokio::net::TcpListener::bind(&bind).await {
-                Ok(listener) => break listener,
+            tries += 1;
+            match resolve_bind(&bind_raw) {
+                Ok(addr) => match tokio::net::TcpListener::bind(&addr).await {
+                    Ok(listener) => break (listener, addr),
+                    Err(e) => {
+                        if tries == 1 || tries % 15 == 0 {
+                            eprintln!("flux: cannot bind {addr} yet ({e}); retrying");
+                        }
+                    }
+                },
                 Err(e) => {
-                    attempts += 1;
-                    if attempts >= 90 {
-                        panic!("flux: cannot bind {bind} after {attempts} attempts: {e}");
+                    if tries == 1 || tries % 15 == 0 {
+                        eprintln!("flux: waiting for the tailnet before binding ({e})");
                     }
-                    if attempts == 1 {
-                        eprintln!("flux: cannot bind {bind} yet ({e}); retrying every 2s");
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(30);
         }
+    } else {
+        let bind = match resolve_bind(&bind_raw) {
+            Ok(bind) => bind,
+            Err(e) => {
+                eprintln!("flux: cannot resolve FLUX_BIND={bind_raw}: {e}");
+                std::process::exit(1);
+            }
+        };
+        // Bind with patience, but bounded: a literal address that
+        // never appears is a configuration error, not a wait.
+        // Panicking after the retries crash-loops the service
+        // until systemd's start limit kills it (seen 2026-12-05),
+        // which is still the honest end for a bad literal — the
+        // journal says exactly which address failed.
+        let listener = {
+            let mut attempts = 0;
+            loop {
+                match tokio::net::TcpListener::bind(&bind).await {
+                    Ok(listener) => break listener,
+                    Err(e) => {
+                        attempts += 1;
+                        if attempts >= 90 {
+                            panic!("flux: cannot bind {bind} after {attempts} attempts: {e}");
+                        }
+                        if attempts == 1 {
+                            eprintln!("flux: cannot bind {bind} yet ({e}); retrying every 2s");
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        };
+        (listener, bind)
     };
     eprintln!("flux: listening on {bind} (MCP at /mcp)");
     axum::serve(
@@ -1551,4 +1722,34 @@ async fn serve() {
     )
     .await
     .expect("server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_lookup_matches_the_uid() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      akinus:x:1000:1000::/home/akinus:/bin/zsh\n";
+        assert_eq!(username_for_uid(passwd, 1000).as_deref(), Some("akinus"));
+        assert_eq!(username_for_uid(passwd, 0).as_deref(), Some("root"));
+        assert_eq!(username_for_uid(passwd, 999), None);
+    }
+
+    #[test]
+    fn provision_script_grants_the_operator() {
+        let script = provision_script(
+            Path::new("/tmp/tailscaled-flux.service"),
+            Some(Path::new("/home/linuxbrew/.linuxbrew/libexec/tailscale")),
+            Some("akinus"),
+        );
+        assert!(
+            script.contains("systemctl enable --now tailscaled-flux"),
+            "{script}"
+        );
+        assert!(script.contains("set --operator=akinus"), "{script}");
+        let bare = provision_script(Path::new("/tmp/u.service"), None, None);
+        assert!(!bare.contains("--operator"), "{bare}");
+    }
 }

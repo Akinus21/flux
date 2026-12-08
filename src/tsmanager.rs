@@ -123,6 +123,12 @@ pub struct TsStatus {
     pub online: bool,
     pub dns_name: Option<String>,
     pub ips: Vec<String>,
+    /// The one next step that would fix the most broken part of
+    /// this status, when there is one — so a status report never
+    /// just describes a corpse. None when the state is healthy
+    /// or deliberate (intent down).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
 }
 
 /// Full `tailscale status --json`, parsed. Reads stdout regardless
@@ -186,26 +192,43 @@ pub fn status(state_dir: &Path) -> TsStatus {
             }
         }
     }
+    st.remedy = remedy_for(&st);
     st
 }
 
-/// Run something as root via the system pkexec (polkit asks on
-/// the desktop), synchronously.
-fn pkexec_run(args: &[&str]) -> Result<(), String> {
-    let pk = crate::pkexec_path()?;
-    let out = std::process::Command::new(pk)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run pkexec: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+/// The remedy for a status: the first thing that is broken, in
+/// the order a user would have to fix them (install before start,
+/// start before login). Pure over the status fields, so it is
+/// testable without a machine in any of these states.
+fn remedy_for(st: &TsStatus) -> Option<String> {
+    if st.intent == "down" {
+        return None;
     }
+    if st.mode == TsMode::Bundled.as_str()
+        && !Path::new("/etc/systemd/system/tailscaled-flux.service").exists()
+    {
+        return Some(
+            "the bundled tailscaled is not installed yet — run `flux tailscale up` and Flux will set it up"
+                .to_string(),
+        );
+    }
+    if st.daemon_active == Some(false) {
+        let mut s = format!(
+            "the {} daemon is not running — run `flux tailscale up`, or start it with: sudo systemctl start {}",
+            st.daemon_unit, st.daemon_unit
+        );
+        if crate::elevator().is_err() {
+            s.push_str(" (no pkexec or sudo on this machine, so Flux cannot start it for you)");
+        }
+        return Some(s);
+    }
+    if st.backend_state.as_deref() == Some("NeedsLogin") {
+        return Some(
+            "this machine is not logged in to Tailscale — run `flux tailscale up` and authorize it in the browser"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// Poll until `tailscale status` answers (any backend state), or
@@ -233,7 +256,7 @@ fn ensure_daemon_running() -> Result<(), String> {
     match detect_mode() {
         TsMode::Adopt => {
             eprintln!("flux: tailscaled is not running — starting it (approve the admin prompt)…");
-            pkexec_run(&["systemctl", "start", "tailscaled"])?;
+            crate::elevator_run(&["systemctl", "start", "tailscaled"])?;
         }
         TsMode::Bundled => {
             if !Path::new("/etc/systemd/system/tailscaled-flux.service").exists() {
@@ -249,7 +272,7 @@ fn ensure_daemon_running() -> Result<(), String> {
             eprintln!(
                 "flux: bundled tailscaled is not running — starting it (approve the admin prompt)…"
             );
-            pkexec_run(&["systemctl", "start", "tailscaled-flux"])?;
+            crate::elevator_run(&["systemctl", "start", "tailscaled-flux"])?;
         }
     }
     match wait_backend(Duration::from_secs(15)) {
@@ -309,7 +332,7 @@ fn exec_down() -> Result<(), String> {
         return Ok(());
     }
     let cli = crate::tailscale_cli().to_string_lossy().into_owned();
-    pkexec_run(&[&cli, "down"])
+    crate::elevator_run(&[&cli, "down"])
 }
 
 /// `tailscale down`: record intent FIRST (a daemon restart must
@@ -337,7 +360,7 @@ pub fn restart(state_dir: &Path) -> Result<TsStatus, String> {
             "the bundled tailscaled is not installed yet — run `flux tailscale up`".to_string(),
         );
     }
-    pkexec_run(&["systemctl", "restart", daemon_unit(mode)])?;
+    crate::elevator_run(&["systemctl", "restart", daemon_unit(mode)])?;
     let _ = wait_backend(Duration::from_secs(15));
     match read_intent(state_dir) {
         Intent::Up => {
@@ -409,6 +432,7 @@ mod tests {
             online: true,
             dns_name: Some("fedora.tail1e0cf4.ts.net".into()),
             ips: vec!["100.109.167.13".into()],
+            remedy: None,
         };
         let v = serde_json::to_value(&st).unwrap();
         assert_eq!(v["mode"], "adopt");
@@ -416,5 +440,35 @@ mod tests {
         assert_eq!(v["ips"][0], "100.109.167.13");
         let back: TsStatus = serde_json::from_value(v).unwrap();
         assert_eq!(back.dns_name.as_deref(), Some("fedora.tail1e0cf4.ts.net"));
+    }
+
+    #[test]
+    fn remedy_points_at_the_broken_step() {
+        let base = TsStatus {
+            mode: "adopt".into(),
+            intent: "up".into(),
+            daemon_unit: "tailscaled".into(),
+            daemon_active: Some(true),
+            backend_state: Some("Running".into()),
+            online: true,
+            dns_name: None,
+            ips: vec![],
+            remedy: None,
+        };
+        assert!(remedy_for(&base).is_none());
+        let mut daemon_down = base.clone();
+        daemon_down.daemon_active = Some(false);
+        daemon_down.backend_state = None;
+        assert!(remedy_for(&daemon_down)
+            .unwrap()
+            .contains("systemctl start tailscaled"));
+        let mut needs_login = base.clone();
+        needs_login.backend_state = Some("NeedsLogin".into());
+        assert!(remedy_for(&needs_login)
+            .unwrap()
+            .contains("flux tailscale up"));
+        let mut intent_down = daemon_down.clone();
+        intent_down.intent = "down".into();
+        assert!(remedy_for(&intent_down).is_none());
     }
 }

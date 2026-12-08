@@ -93,6 +93,9 @@ pub fn format_tailscale(st: &TsStatus) -> String {
     } else {
         s.push_str("  intent:    up\n");
     }
+    if let Some(remedy) = &st.remedy {
+        s.push_str(&format!("  note:      {remedy}\n"));
+    }
     s
 }
 
@@ -271,6 +274,7 @@ mod tests {
             online: true,
             dns_name: Some("fedora.tail1e0cf4.ts.net".into()),
             ips: vec!["100.109.167.13".into(), "fd7a:115c:a1e0::1".into()],
+            remedy: Some("the tailscaled daemon is not running".into()),
         };
         let out = format_tailscale(&st);
         assert!(out.contains("adopted system install"), "{out}");
@@ -279,6 +283,7 @@ mod tests {
         assert!(out.contains("fedora.tail1e0cf4.ts.net"), "{out}");
         assert!(out.contains("100.109.167.13"), "{out}");
         assert!(out.contains("intent:    up"), "{out}");
+        assert!(out.contains("note:      the tailscaled daemon is not running"), "{out}");
     }
 
     #[test]
@@ -292,6 +297,7 @@ mod tests {
             online: false,
             dns_name: None,
             ips: vec![],
+            remedy: None,
         };
         let out = format_tailscale(&st);
         assert!(out.contains("bundled with flux"), "{out}");
