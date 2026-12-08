@@ -37,6 +37,7 @@
 
 mod cli;
 mod control;
+mod setup;
 mod tsmanager;
 
 use axum::{
@@ -1566,7 +1567,7 @@ fn main() {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(serve());
         }
-        Ok(cmd) => std::process::exit(cli::run(cmd)),
+        Ok(cmd) => std::process::exit(cli::run(cmd, &argv)),
         Err(e) => {
             eprintln!("flux: {e}\n\n{}", cli::USAGE);
             std::process::exit(2);

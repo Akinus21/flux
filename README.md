@@ -21,14 +21,18 @@ connection up (see "Tailscale: a Flux dependency" below), and
 you drive it with `flux tailscale …` or the MCP tools, not by
 hand.
 
-1. Install Flux:
-   - Homebrew: `brew install akinus21/tap/flux`, then
-     `brew services start flux`
+1. Install Flux, then run **`flux setup`** — it does everything
+   else itself: provisions and logs in Tailscale, creates and
+   starts the service, writes the bind/trust configuration, and
+   enables linger so the daemon survives logout. Add
+   `--trust <ip>` (repeatable; `name:<device>` works too) to let
+   specific peers in without the bearer token. Re-running setup
+   is safe — it fills gaps and never overwrites configuration
+   that already exists.
+   - Homebrew: `brew install akinus21/tap/flux`, then `flux setup`
    - Or download the release tarball (it contains `flux` plus the
      `tailscale`/`tailscaled` binaries — keep them together), put
-     `flux` on your PATH, copy `flux.service` to
-     `~/.config/systemd/user/`, adjust `ExecStart` to the binary's
-     path, and `systemctl --user enable --now flux`
+     `flux` on your PATH, then `flux setup`
 
    On first start, if no Tailscale install exists, Flux installs
    its bundled daemon as a system service (one polkit prompt) with

@@ -25,6 +25,10 @@ usage:
   flux tailscale up         bring tailscale up (daemon, or directly if it's down)
   flux tailscale down       take tailscale down (the daemon will leave it down)
   flux tailscale restart    restart the tailscaled daemon
+  flux setup [--bind <value>] [--trust <peer>]...
+                            set flux up on this machine — tailscale,
+                            service, config, linger. First run does
+                            everything; re-running only fills gaps.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,6 +39,7 @@ pub enum Cli {
     TsUp,
     TsDown,
     TsRestart,
+    Setup,
     Help,
 }
 
@@ -49,6 +54,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         ["tailscale", "up"] => Ok(Cli::TsUp),
         ["tailscale", "down"] => Ok(Cli::TsDown),
         ["tailscale", "restart"] => Ok(Cli::TsRestart),
+        ["setup", ..] => Ok(Cli::Setup),
         ["tailscale", ..] => Err("expected: flux tailscale status|up|down|restart".to_string()),
         [other, ..] => Err(format!("unknown command: {other}")),
     }
@@ -212,8 +218,35 @@ fn cmd_ts_via_daemon(op: &str, cmd: &str) -> i32 {
     )
 }
 
+/// Parse `flux setup` flags (args include the leading "setup").
+fn parse_setup(args: &[String]) -> Result<crate::setup::Opts, String> {
+    let mut opts = crate::setup::Opts {
+        bind: "tailscale".to_string(),
+        trusts: Vec::new(),
+    };
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--bind" => {
+                opts.bind = it
+                    .next()
+                    .ok_or("--bind needs a value (e.g. tailscale, 127.0.0.1:8377)")?
+                    .clone();
+            }
+            "--trust" => {
+                let peer = it
+                    .next()
+                    .ok_or("--trust needs a value (an IP, or name:<device>)")?;
+                opts.trusts.push(peer.clone());
+            }
+            other => return Err(format!("unknown setup option: {other}")),
+        }
+    }
+    Ok(opts)
+}
+
 /// Run a non-serve command; returns the process exit code.
-pub fn run(cmd: Cli) -> i32 {
+pub fn run(cmd: Cli, args: &[String]) -> i32 {
     match cmd {
         Cli::Serve => unreachable!("serve is handled by main"),
         Cli::Help => {
@@ -225,6 +258,13 @@ pub fn run(cmd: Cli) -> i32 {
         Cli::TsUp => cmd_ts_up(),
         Cli::TsDown => cmd_ts_via_daemon("take down", "tailscale.down"),
         Cli::TsRestart => cmd_ts_via_daemon("restart", "tailscale.restart"),
+        Cli::Setup => match parse_setup(args) {
+            Ok(opts) => crate::setup::run(opts),
+            Err(e) => {
+                eprintln!("flux: {e}\n\n{USAGE}");
+                2
+            }
+        },
     }
 }
 
