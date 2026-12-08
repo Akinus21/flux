@@ -58,7 +58,7 @@ jobs:
         run: |
           NEW_VERSION="${{ steps.tag.outputs.new_tag }}"
           NEW_VERSION="${NEW_VERSION#v}"
-          sed -i "0,/^version = /s//version = \"${NEW_VERSION}\"/" Cargo.toml
+          sed -i "0,/^version = .*/s//version = \"${NEW_VERSION}\"/" Cargo.toml
           cargo update -p flux
           grep -m1 '^version = ' Cargo.toml
 
