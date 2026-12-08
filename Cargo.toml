@@ -1,6 +1,6 @@
 [package]
 name = "flux"
-version = "0.1.0"
+version = "0.1.15"
 edition = "2021"
 description = "MCP server for AI administration of a Niello OS desktop"
 license = "MIT"
