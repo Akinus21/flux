@@ -1,7 +1,7 @@
 //! flux-tray — a StatusNotifierItem (system tray) companion for Flux.
 //!
 //! Shows at a glance whether the Flux MCP service and Tailscale are
-//! up, and offers the handful of controls Gabriel reaches for:
+//! up, and offers the handful of controls Akinus21 reaches for:
 //! start/stop/restart Flux, connect/disconnect Tailscale, restart
 //! tailscaled, copy the tailnet address, open the Flux log.
 //!
@@ -34,7 +34,7 @@ use ksni::{Icon, ToolTip, Tray, TrayMethods};
 // Status polling
 // ---------------------------------------------------------------------------
 
-/// Flux unit candidates, most-preferred first. On Gabriel's machine
+/// Flux unit candidates, most-preferred first. On Akinus21's machine
 /// Flux runs as the Homebrew service; the baked image unit is the
 /// fallback for standalone installs.
 const FLUX_UNITS: [&str; 2] = ["sh.brew.flux.service", "flux.service"];
