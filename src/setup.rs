@@ -14,10 +14,14 @@
 //! the daemon's own run_command (it restarts the service only
 //! when it actually changed the configuration).
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use crate::tsmanager;
 
 pub struct Opts {
@@ -28,6 +32,7 @@ pub struct Opts {
     pub trusts: Vec<String>,
 }
 
+#[cfg(unix)]
 fn systemctl_user(args: &[&str]) -> Result<String, String> {
     let out = Command::new("systemctl")
         .arg("--user")
@@ -45,6 +50,7 @@ fn systemctl_user(args: &[&str]) -> Result<String, String> {
     }
 }
 
+#[cfg(unix)]
 fn run_ok(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
@@ -54,6 +60,7 @@ fn run_ok(program: &str, args: &[&str]) -> bool {
 }
 
 /// The unit's merged Environment line, "" when unreadable.
+#[cfg(unix)]
 fn unit_environment(unit: &str) -> String {
     systemctl_user(&["show", unit, "-p", "Environment", "--value"])
         .map(|s| s.trim().to_string())
@@ -62,11 +69,13 @@ fn unit_environment(unit: &str) -> String {
 
 /// Does a `systemctl show -p Environment` value set KEY?
 /// (Flux's values never contain spaces, so tokenizing is safe.)
+#[cfg(unix)]
 fn env_has(env: &str, key: &str) -> bool {
     env.split_whitespace()
         .any(|tok| tok.starts_with(&format!("{key}=")))
 }
 
+#[cfg(unix)]
 fn env_value<'a>(env: &'a str, key: &str) -> Option<&'a str> {
     env.split_whitespace()
         .find_map(|tok| tok.strip_prefix(&format!("{key}=")))
@@ -74,6 +83,7 @@ fn env_value<'a>(env: &'a str, key: &str) -> Option<&'a str> {
 
 /// The drop-in body carrying only what's missing; None when
 /// there is nothing to write.
+#[cfg(unix)]
 fn dropin_contents(bind: Option<&str>, trusts: &[String]) -> Option<String> {
     if bind.is_none() && trusts.is_empty() {
         return None;
@@ -92,6 +102,7 @@ fn dropin_contents(bind: Option<&str>, trusts: &[String]) -> Option<String> {
 }
 
 /// The standalone unit for non-Homebrew installs.
+#[cfg(unix)]
 fn unit_contents(exe: &Path, bind: &str, trusts: &[String]) -> String {
     let mut s = format!(
         "[Unit]\n\
@@ -117,6 +128,7 @@ fn unit_contents(exe: &Path, bind: &str, trusts: &[String]) -> String {
 
 /// True when the binary lives in a Homebrew Cellar — the sign of
 /// a brew install, whose service brew itself should generate.
+#[cfg(unix)]
 fn is_brew_exe(exe: &Path) -> bool {
     exe.to_string_lossy().contains("/Cellar/flux/")
 }
@@ -124,6 +136,7 @@ fn is_brew_exe(exe: &Path) -> bool {
 /// Write the bind/trust drop-in for the brew unit, filling only
 /// the values that are not already set. Returns true when a file
 /// was written (the caller then reloads + restarts).
+#[cfg(unix)]
 fn configure_brew_dropin(
     user_dir: &Path,
     opts: &Opts,
@@ -171,6 +184,7 @@ fn configure_brew_dropin(
 
 /// Install + configure the service; returns the report lines.
 /// Restarts the unit only when the configuration changed.
+#[cfg(unix)]
 fn setup_service(home: &Path, opts: &Opts) -> Result<Vec<String>, String> {
     let mut report: Vec<String> = Vec::new();
     let user_dir = home.join(".config/systemd/user");
@@ -229,6 +243,7 @@ fn setup_service(home: &Path, opts: &Opts) -> Result<Vec<String>, String> {
 
 /// Linger keeps the user manager (and flux) alive after logout —
 /// essential on a headless server, invisible on a desktop.
+#[cfg(unix)]
 fn linger_step() {
     let Some(user) = crate::current_username() else {
         return;
@@ -260,6 +275,14 @@ fn linger_step() {
     );
 }
 
+/// Windows setup lives in the platform module (service
+/// registration instead of systemd units and linger).
+#[cfg(windows)]
+pub fn run(opts: Opts) -> i32 {
+    crate::platform::windows::windows_setup(&opts)
+}
+
+#[cfg(unix)]
 pub fn run(opts: Opts) -> i32 {
     let home = crate::home_dir();
     let state_dir: PathBuf = home.join(".local/state/flux");
@@ -331,7 +354,7 @@ pub fn run(opts: Opts) -> i32 {
     0
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

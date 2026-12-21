@@ -37,6 +37,7 @@
 
 mod cli;
 mod control;
+mod platform;
 mod setup;
 mod tsmanager;
 
@@ -69,6 +70,10 @@ const MAX_OUTPUT: usize = 64_000;
 struct AppState {
     token: String,
     trusted_peers: Vec<IpAddr>,
+    // Read on Linux (the operator's home scopes the file
+    // tools); on Windows the file scope comes from the
+    // session agent / setup-time profile instead.
+    #[cfg_attr(windows, allow(dead_code))]
     home: PathBuf,
     state_dir: PathBuf,
 }
@@ -148,6 +153,14 @@ fn tailscale_cli() -> PathBuf {
     if let Some(p) = on_path("tailscale") {
         return p;
     }
+    // The platform's standard install location (Windows: the
+    // MSI's Program Files dir, which is not on the service's
+    // PATH).
+    if let Some(p) = platform::tailscale_cli_extra_path() {
+        if p.is_file() {
+            return p;
+        }
+    }
     if let Some(p) = bundled_tailscale("tailscale") {
         return p;
     }
@@ -158,12 +171,19 @@ fn tailscale_cli() -> PathBuf {
 /// copy bundled with Flux)? Decides whether first-run daemon
 /// provisioning is appropriate: a machine with its own Tailscale
 /// keeps it, untouched.
+#[cfg(unix)]
 fn system_tailscale_installed() -> bool {
     on_path("tailscale").is_some()
         || Path::new("/usr/lib/systemd/system/tailscaled.service").exists()
         || Path::new("/etc/systemd/system/tailscaled.service").exists()
         || Path::new("/usr/sbin/tailscaled").exists()
         || Path::new("/usr/bin/tailscaled").exists()
+}
+
+#[cfg(windows)]
+#[allow(dead_code)] // parity with the unix probe; Windows mode detection is adopt-only
+fn system_tailscale_installed() -> bool {
+    platform::tailscale_cli_present()
 }
 
 /// The root shell script that installs the bundled-tailscaled
@@ -174,6 +194,7 @@ fn system_tailscale_installed() -> bool {
 /// 2026-12-07 on a headless server, where the grant existed
 /// nowhere and the first login needed a hand-run sudo command
 /// Flux never mentioned).
+#[cfg(unix)]
 fn provision_script(tmp_unit: &Path, cli: Option<&Path>, user: Option<&str>) -> String {
     let mut script = format!(
         "set -e; install -m 0644 {} /etc/systemd/system/tailscaled-flux.service; systemctl daemon-reload; systemctl enable --now tailscaled-flux",
@@ -193,6 +214,14 @@ fn provision_script(tmp_unit: &Path, cli: Option<&Path>, user: Option<&str>) -> 
 /// step (see elevator()). State lands in the standard
 /// /var/lib/tailscale, so a later real Tailscale package install
 /// adopts the same login.
+#[cfg(windows)]
+fn provision_bundled_tailscale() -> Result<(), String> {
+    // There is no bundled mode on Windows: Tailscale ships as
+    // an MSI with its own service, and Flux only adopts it.
+    Err("bundled Tailscale provisioning is not supported on Windows — install Tailscale from its Windows installer and Flux will adopt it".to_string())
+}
+
+#[cfg(unix)]
 fn provision_bundled_tailscale() -> Result<(), String> {
     let daemon = bundled_tailscale("tailscaled")
         .ok_or_else(|| "no bundled tailscaled in this install".to_string())?;
@@ -205,14 +234,10 @@ fn provision_bundled_tailscale() -> Result<(), String> {
     std::fs::write(&tmp_unit, &unit)
         .map_err(|e| format!("cannot stage the tailscaled unit: {e}"))?;
     eprintln!("flux: setting up the bundled Tailscale daemon — approve the admin prompt…");
-    let _ = std::process::Command::new("notify-send")
-        .args([
-            "-a",
-            "Flux",
-            "Tailscale setup",
-            "Flux is installing its bundled Tailscale daemon — approve the admin prompt.",
-        ])
-        .status();
+    platform::notify(
+        "Tailscale setup",
+        "Flux is installing its bundled Tailscale daemon — approve the admin prompt.",
+    );
     let cli = bundled_tailscale("tailscale");
     let script = provision_script(
         &tmp_unit,
@@ -314,14 +339,10 @@ fn tailscale_backend_state() -> Option<String> {
 fn surface_login_url(state_dir: &Path, url: &str) {
     eprintln!("flux: Tailscale login required — authorize this machine at: {url}");
     let _ = std::fs::write(state_dir.join("tailscale-login.txt"), format!("{url}\n"));
-    let _ = std::process::Command::new("notify-send")
-        .args([
-            "-a",
-            "Flux",
-            "Tailscale login",
-            &format!("Authorize this machine: {url}"),
-        ])
-        .status();
+    platform::notify(
+        "Tailscale login",
+        &format!("Authorize this machine: {url}"),
+    );
 }
 
 /// One `tailscale up` attempt. The command blocks until the user
@@ -372,24 +393,35 @@ fn ensure_tailscale_up(state_dir: &Path) -> Result<(), String> {
     let cli = tailscale_cli().to_string_lossy().into_owned();
     let plain = vec![cli.clone(), "up".to_string()];
     if let Err(e) = tailscale_up_attempt(state_dir, &plain) {
+        // Windows: the daemon runs as SYSTEM, so a plain attempt
+        // already has every right there is — an "elevated" retry
+        // could only mean a prompt, and Flux never prompts.
+        #[cfg(windows)]
+        return Err(e);
+        #[cfg(unix)]
         eprintln!("flux: plain `tailscale up` did not complete ({e}); retrying elevated…");
-        let mut elevated = elevator()?;
-        elevated.push(cli);
-        elevated.push("up".to_string());
-        if let Err(e2) = tailscale_up_attempt(state_dir, &elevated) {
-            if e.contains("checkprefs access denied") || e2.contains("checkprefs access denied") {
-                // The daemon only lets its designated operator
-                // change prefs. Name the one command that fixes
-                // it — on the first headless install this exact
-                // wall cost a full manual detour (2026-12-07).
-                let user =
-                    current_username().unwrap_or_else(|| "<your-username>".to_string());
-                return Err(format!(
-                    "tailscaled will not let this user change its settings (checkprefs access denied). Grant operator rights once, by hand:  sudo {} set --operator={user}  — then run `flux tailscale up` again",
-                    tailscale_cli().display()
-                ));
+        #[cfg(unix)]
+        {
+            let mut elevated = elevator()?;
+            elevated.push(cli);
+            elevated.push("up".to_string());
+            if let Err(e2) = tailscale_up_attempt(state_dir, &elevated) {
+                if e.contains("checkprefs access denied")
+                    || e2.contains("checkprefs access denied")
+                {
+                    // The daemon only lets its designated operator
+                    // change prefs. Name the one command that fixes
+                    // it — on the first headless install this exact
+                    // wall cost a full manual detour (2026-12-07).
+                    let user =
+                        current_username().unwrap_or_else(|| "<your-username>".to_string());
+                    return Err(format!(
+                        "tailscaled will not let this user change its settings (checkprefs access denied). Grant operator rights once, by hand:  sudo {} set --operator={user}  — then run `flux tailscale up` again",
+                        tailscale_cli().display()
+                    ));
+                }
+                return Err(e2);
             }
-            return Err(e2);
         }
     }
     match tailscale_backend_state().as_deref() {
@@ -439,19 +471,30 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn generate_token() -> String {
-    // 32 bytes from the kernel CSPRNG, hex-encoded.
+    // 32 bytes from the OS CSPRNG, hex-encoded.
     let mut buf = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
+    platform::fill_random(&mut buf);
+    if buf.iter().all(|&b| b == 0) {
+        // The CSPRNG read failed outright (never observed in
+        // practice): mix in time and pid rather than shipping a
+        // predictable all-zero token.
+        let seed = now_unix() ^ (std::process::id() as u64) << 32;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (seed >> ((i % 8) * 8)) as u8 ^ (i as u8).wrapping_mul(31);
+        }
     }
     hex(&buf)
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    if let Some(h) = std::env::var_os("HOME") {
+        return PathBuf::from(h);
+    }
+    // Windows has no HOME; the profile env var is the analogue.
+    if let Some(h) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(h);
+    }
+    PathBuf::from("/")
 }
 
 /// Resolve the bearer token: FLUX_TOKEN env, then ~/.config/flux/token,
@@ -537,6 +580,7 @@ async fn run_prog(prog: &str, args: &[String], timeout_secs: u64) -> CmdOut {
 /// with "pkexec must be setuid root" even though the real pkexec is
 /// fine (hit live 2026-12-05). Pin the system paths and verify the
 /// setuid-root bit, so a failure says what is actually wrong.
+#[cfg(unix)]
 fn pkexec_path() -> Result<&'static str, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for cand in ["/usr/bin/pkexec", "/bin/pkexec"] {
@@ -561,6 +605,7 @@ fn pkexec_path() -> Result<&'static str, String> {
 /// instead of hanging on a prompt nobody can answer). The MCP
 /// run_elevated tool deliberately does NOT use this: remote
 /// elevation stays polkit-only.
+#[cfg(unix)]
 fn elevator() -> Result<Vec<String>, String> {
     use std::io::IsTerminal;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -584,6 +629,7 @@ fn elevator() -> Result<Vec<String>, String> {
 /// Run something as root, synchronously, through the elevation
 /// prefix (see elevator()). Shared by the Tailscale setup paths
 /// in main and tsmanager.
+#[cfg(unix)]
 fn elevator_run(args: &[&str]) -> Result<(), String> {
     let prefix = elevator()?;
     let out = std::process::Command::new(&prefix[0])
@@ -606,6 +652,16 @@ fn elevator_run(args: &[&str]) -> Result<(), String> {
 /// /proc/self/status's uid matched against /etc/passwd — no $USER
 /// trust (daemons inherit odd environments). None when it cannot
 /// be determined.
+#[cfg(windows)]
+#[allow(dead_code)] // its callers are unix-only today; kept for parity
+fn current_username() -> Option<String> {
+    // The daemon runs as SYSTEM, so this is the service account,
+    // not the console user — it is only used for diagnostics on
+    // Windows (operator grants and linger are Linux concepts).
+    std::env::var("USERNAME").ok().filter(|s| !s.is_empty())
+}
+
+#[cfg(unix)]
 fn current_username() -> Option<String> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let uid: u32 = status.lines().find_map(|line| {
@@ -619,6 +675,7 @@ fn current_username() -> Option<String> {
     username_for_uid(&passwd, uid)
 }
 
+#[cfg(unix)]
 fn username_for_uid(passwd: &str, uid: u32) -> Option<String> {
     passwd.lines().find_map(|line| {
         let mut parts = line.split(':');
@@ -631,6 +688,7 @@ fn username_for_uid(passwd: &str, uid: u32) -> Option<String> {
 
 /// Run a command as root via the system pkexec (polkit asks the
 /// user on their desktop). Shared by run_elevated and bootc_upgrade.
+#[cfg(unix)]
 async fn run_pkexec(args: &[String], timeout_secs: u64) -> CmdOut {
     match pkexec_path() {
         Ok(pk) => run_prog(pk, args, timeout_secs).await,
@@ -711,8 +769,45 @@ async fn run_prog_env(
 }
 
 /// Run a shell command line via `sh -c`.
+#[cfg(unix)]
 async fn run_shell(command: &str, timeout_secs: u64) -> CmdOut {
     run_prog("sh", &["-c".into(), command.into()], timeout_secs).await
+}
+
+/// Run a command line in the platform shell (Windows:
+/// PowerShell, in the service's SYSTEM context).
+#[cfg(windows)]
+async fn run_shell(command: &str, timeout_secs: u64) -> CmdOut {
+    run_prog(
+        "powershell",
+        &[
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            command.into(),
+        ],
+        timeout_secs,
+    )
+    .await
+}
+
+/// Run a command line with root privileges. Linux: via pkexec,
+/// so the user approves on their desktop. Windows: the service
+/// already runs as SYSTEM, so elevated execution is just
+/// execution — no prompt exists on this path, ever, by design
+/// (see docs/windows-port.md).
+#[cfg(unix)]
+async fn run_elevated_shell(command: &str, timeout_secs: u64) -> CmdOut {
+    run_pkexec(
+        &["sh".into(), "-c".into(), command.into()],
+        timeout_secs,
+    )
+    .await
+}
+
+#[cfg(windows)]
+async fn run_elevated_shell(command: &str, timeout_secs: u64) -> CmdOut {
+    run_shell(command, timeout_secs).await
 }
 
 // ── GUI input (ydotool) ─────────────────────────────────────
@@ -991,6 +1086,127 @@ fn arg_u64(args: &Value, key: &str, default: u64) -> u64 {
     args.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
 }
 
+// ── per-platform tool helpers ────────────────────────────────
+
+/// The home directory the file tools scope to. Linux: the
+/// daemon user's home. Windows: the service is SYSTEM and has
+/// no meaningful home, so this resolves to the active console
+/// user's profile (via the capture agent) or the owner profile
+/// setup recorded.
+#[cfg(unix)]
+async fn file_home(state: &AppState) -> Result<PathBuf, String> {
+    Ok(state.home.clone())
+}
+
+#[cfg(windows)]
+async fn file_home(state: &AppState) -> Result<PathBuf, String> {
+    let sd = state.state_dir.clone();
+    tokio::task::spawn_blocking(move || platform::windows::file_home(&sd))
+        .await
+        .map_err(|e| format!("file-home task failed: {e}"))?
+}
+
+#[cfg(unix)]
+async fn svc_status(unit: &str) -> CmdOut {
+    run_prog(
+        "systemctl",
+        &[
+            "--user".into(),
+            "status".into(),
+            "--no-pager".into(),
+            unit.to_string(),
+        ],
+        30,
+    )
+    .await
+}
+
+#[cfg(windows)]
+async fn svc_status(unit: &str) -> CmdOut {
+    platform::windows::service_status(unit).await
+}
+
+#[cfg(unix)]
+async fn svc_restart(unit: &str) -> CmdOut {
+    run_prog(
+        "systemctl",
+        &["--user".into(), "restart".into(), unit.to_string()],
+        60,
+    )
+    .await
+}
+
+#[cfg(windows)]
+async fn svc_restart(unit: &str) -> CmdOut {
+    platform::windows::service_restart(unit).await
+}
+
+#[cfg(unix)]
+async fn journal_read(unit: Option<&str>, lines: u64) -> CmdOut {
+    let lines_s = lines.to_string();
+    let mut a: Vec<String> = vec!["--user".into(), "--no-pager".into(), "-n".into(), lines_s];
+    if let Some(u) = unit {
+        a.push("-u".into());
+        a.push(u.to_string());
+    }
+    run_prog("journalctl", &a, 30).await
+}
+
+#[cfg(windows)]
+async fn journal_read(unit: Option<&str>, lines: u64) -> CmdOut {
+    platform::windows::journal(unit, lines).await
+}
+
+#[cfg(unix)]
+async fn system_info_text(_state: &AppState) -> String {
+    let hostname = run_prog("hostname", &[], 10).await.stdout.trim().to_string();
+    let kernel = run_prog("uname", &["-r".into()], 10)
+        .await
+        .stdout
+        .trim()
+        .to_string();
+    let uptime = run_prog("uptime", &["-p".into()], 10)
+        .await
+        .stdout
+        .trim()
+        .to_string();
+    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+    let os = std::fs::read_to_string("/etc/os-release")
+        .unwrap_or_default()
+        .lines()
+        .find(|l| l.starts_with("PRETTY_NAME="))
+        .map(|l| {
+            l.trim_start_matches("PRETTY_NAME=")
+                .trim_matches('"')
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let bootc = run_prog("bootc", &["status".into()], 30).await;
+    let bootc_text = if bootc.code == Some(0) {
+        truncate(bootc.stdout, 4_000)
+    } else {
+        "(bootc status unavailable)".into()
+    };
+    format!(
+        "host: {hostname}\nuser: {user}\nos: {os}\nkernel: {kernel}\nuptime: {uptime}\n\nbootc status:\n{bootc_text}"
+    )
+}
+
+#[cfg(windows)]
+async fn system_info_text(_state: &AppState) -> String {
+    platform::windows::system_info_text().await
+}
+
+/// The unsupported-on-this-platform tool result.
+/// Used by the Windows tool arms; Linux implements every tool.
+#[cfg_attr(unix, allow(dead_code))]
+fn unsupported(tool: &str, platform_name: &str, why: &str) -> Value {
+    text_result(
+        format!("{tool} is not supported on {platform_name}: {why}"),
+        true,
+    )
+}
+
 // ── tools ────────────────────────────────────────────────────
 
 fn tool_list() -> Value {
@@ -1166,6 +1382,24 @@ fn tool_list() -> Value {
 
 async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
     audit(state, name, args).await;
+    // Windows scope cut (2026-12-21): no keyboard/mouse control.
+    // The tools stay in the list (one tool surface across
+    // platforms) and answer honestly instead of pretending.
+    #[cfg(windows)]
+    if matches!(
+        name,
+        "pointer_move"
+            | "pointer_move_relative"
+            | "pointer_click"
+            | "type_text"
+            | "key_press"
+    ) {
+        return unsupported(
+            name,
+            "Windows",
+            "GUI input is not part of the Windows port — the capture agent is capture-only (screenshots). Use the Linux desktop for pointer and keyboard control.",
+        );
+    }
     match name {
         "run_command" => match arg_str(args, "command") {
             Ok(cmd) => cmd_result(run_shell(&cmd, arg_u64(args, "timeout_secs", 60)).await),
@@ -1173,41 +1407,69 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
         },
         "run_elevated" => match arg_str(args, "command") {
             Ok(cmd) => {
-                let out = run_pkexec(
-                    &["sh".into(), "-c".into(), cmd],
-                    arg_u64(args, "timeout_secs", 300),
-                )
-                .await;
+                let out = run_elevated_shell(&cmd, arg_u64(args, "timeout_secs", 300)).await;
                 cmd_result(out)
             }
             Err(e) => text_result(e, true),
         },
         "bootc_status" => {
-            let out = run_prog("bootc", &["status".into()], 60).await;
-            cmd_result(out)
+            #[cfg(windows)]
+            {
+                unsupported(
+                    "bootc_status",
+                    "Windows",
+                    "bootc is the Linux/Niello image manager and has no Windows equivalent.",
+                )
+            }
+            #[cfg(unix)]
+            {
+                let out = run_prog("bootc", &["status".into()], 60).await;
+                cmd_result(out)
+            }
         }
         "bootc_upgrade" => {
-            let out = run_pkexec(
-                &["bootc".into(), "upgrade".into()],
-                arg_u64(args, "timeout_secs", 1200),
-            )
-            .await;
-            cmd_result(out)
+            #[cfg(windows)]
+            {
+                unsupported(
+                    "bootc_upgrade",
+                    "Windows",
+                    "bootc is the Linux/Niello image manager and has no Windows equivalent.",
+                )
+            }
+            #[cfg(unix)]
+            {
+                let out = run_pkexec(
+                    &["bootc".into(), "upgrade".into()],
+                    arg_u64(args, "timeout_secs", 1200),
+                )
+                .await;
+                cmd_result(out)
+            }
         }
-        "read_file" => match arg_str(args, "path").and_then(|p| path_in_home(&state.home, &p)) {
-            Ok(path) => match tokio::fs::read_to_string(&path).await {
-                Ok(content) => text_result(truncate(content, MAX_OUTPUT), false),
-                Err(e) => text_result(format!("read failed: {e}"), true),
-            },
-            Err(e) => text_result(e, true),
-        },
+        "read_file" => {
+            let res = async {
+                let p = arg_str(args, "path")?;
+                let home = file_home(state).await?;
+                path_in_home(&home, &p)
+            }
+            .await;
+            match res {
+                Ok(path) => match tokio::fs::read_to_string(&path).await {
+                    Ok(content) => text_result(truncate(content, MAX_OUTPUT), false),
+                    Err(e) => text_result(format!("read failed: {e}"), true),
+                },
+                Err(e) => text_result(e, true),
+            }
+        }
         "write_file" => {
-            let res = (|| {
+            let res = async {
                 let p = arg_str(args, "path")?;
                 let content = arg_str(args, "content")?;
-                let path = path_in_home(&state.home, &p)?;
-                Ok((path, content))
-            })();
+                let home = file_home(state).await?;
+                let path = path_in_home(&home, &p)?;
+                Ok::<(PathBuf, String), String>((path, content))
+            }
+            .await;
             match res {
                 Ok((path, content)) => {
                     if let Some(parent) = path.parent() {
@@ -1223,19 +1485,10 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
         }
         "service_status" => match arg_str(args, "unit") {
             Ok(unit) => {
-                let out = run_prog(
-                    "systemctl",
-                    &[
-                        "--user".into(),
-                        "status".into(),
-                        "--no-pager".into(),
-                        unit,
-                    ],
-                    30,
-                )
-                .await;
-                // systemctl status exits non-zero for inactive units;
-                // the output is still the answer, so don't flag it.
+                let out = svc_status(&unit).await;
+                // Status exits non-zero for inactive units on
+                // both platforms; the output is still the
+                // answer, so don't flag it.
                 let mut r = cmd_result(out);
                 r["isError"] = json!(false);
                 r
@@ -1244,32 +1497,38 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
         },
         "service_restart" => match arg_str(args, "unit") {
             Ok(unit) => {
-                let out = run_prog(
-                    "systemctl",
-                    &["--user".into(), "restart".into(), unit],
-                    60,
-                )
-                .await;
+                let out = svc_restart(&unit).await;
                 cmd_result(out)
             }
             Err(e) => text_result(e, true),
         },
         "journal" => {
-            let lines = arg_u64(args, "lines", 100).to_string();
-            let mut a: Vec<String> = vec![
-                "--user".into(),
-                "--no-pager".into(),
-                "-n".into(),
-                lines,
-            ];
-            if let Some(u) = args.get("unit").and_then(|v| v.as_str()) {
-                a.push("-u".into());
-                a.push(u.to_string());
-            }
-            let out = run_prog("journalctl", &a, 30).await;
+            let lines = arg_u64(args, "lines", 100);
+            let unit = args.get("unit").and_then(|v| v.as_str());
+            let out = journal_read(unit, lines).await;
             cmd_result(out)
         }
         "screenshot" => {
+            // Windows: the capture agent in the active console
+            // session grabs the desktop (the service itself sits
+            // in session 0 with no desktop to capture).
+            #[cfg(windows)]
+            {
+                match tokio::task::spawn_blocking(platform::windows::screenshot_png).await {
+                    Ok(Ok(buf)) => json!({
+                        "content": [{
+                            "type": "image",
+                            "data": B64.encode(&buf),
+                            "mimeType": "image/png"
+                        }],
+                        "isError": false
+                    }),
+                    Ok(Err(e)) => text_result(format!("screenshot failed: {e}"), true),
+                    Err(e) => text_result(format!("screenshot task failed: {e}"), true),
+                }
+            }
+            #[cfg(unix)]
+            {
             // grim writes the PNG to stdout when the output is "-".
             let child = Command::new("grim")
                 .args(["-t", "png", "-"])
@@ -1309,43 +1568,9 @@ async fn call_tool(state: &AppState, name: &str, args: &Value) -> Value {
                 }
                 Err(e) => text_result(format!("screenshot failed: cannot run grim: {e}"), true),
             }
+            }
         }
-        "system_info" => {
-            let hostname = run_prog("hostname", &[], 10).await.stdout.trim().to_string();
-            let kernel = run_prog("uname", &["-r".into()], 10)
-                .await
-                .stdout
-                .trim()
-                .to_string();
-            let uptime = run_prog("uptime", &["-p".into()], 10)
-                .await
-                .stdout
-                .trim()
-                .to_string();
-            let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
-            let os = std::fs::read_to_string("/etc/os-release")
-                .unwrap_or_default()
-                .lines()
-                .find(|l| l.starts_with("PRETTY_NAME="))
-                .map(|l| {
-                    l.trim_start_matches("PRETTY_NAME=")
-                        .trim_matches('"')
-                        .to_string()
-                })
-                .unwrap_or_else(|| "unknown".into());
-            let bootc = run_prog("bootc", &["status".into()], 30).await;
-            let bootc_text = if bootc.code == Some(0) {
-                truncate(bootc.stdout, 4_000)
-            } else {
-                "(bootc status unavailable)".into()
-            };
-            text_result(
-                format!(
-                    "host: {hostname}\nuser: {user}\nos: {os}\nkernel: {kernel}\nuptime: {uptime}\n\nbootc status:\n{bootc_text}"
-                ),
-                false,
-            )
-        }
+        "system_info" => text_result(system_info_text(state).await, false),
         "pointer_move" => match (arg_i64(args, "x"), arg_i64(args, "y")) {
             (Some(x), Some(y)) => {
                 run_ydotool(&[
@@ -1563,10 +1788,7 @@ async fn health() -> Response {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match cli::parse(&argv) {
-        Ok(cli::Cli::Serve) => {
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(serve());
-        }
+        Ok(cli::Cli::Serve) => serve_entry(),
         Ok(cmd) => std::process::exit(cli::run(cmd, &argv)),
         Err(e) => {
             eprintln!("flux: {e}\n\n{}", cli::USAGE);
@@ -1575,10 +1797,27 @@ fn main() {
     }
 }
 
+/// Platform entry for the server: on Linux a plain runtime;
+/// on Windows the SCM dispatcher gets first claim (see
+/// platform::windows::serve_entry) with a console fallback.
+#[cfg(unix)]
+fn serve_entry() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(serve());
+}
+
+#[cfg(windows)]
+fn serve_entry() {
+    platform::windows::serve_entry();
+}
+
 async fn serve() {
     let home = home_dir();
-    let state_dir = home.join(".local/state/flux");
+    let state_dir = platform::state_dir(&home);
     let _ = std::fs::create_dir_all(&state_dir);
+    // Windows services do not inherit a user environment; setup
+    // records configuration in flux.conf there. No-op on Linux.
+    platform::apply_config_file(&state_dir);
     let token = resolve_token(&home, &state_dir);
     let bind_raw = std::env::var("FLUX_BIND").unwrap_or_else(|_| "127.0.0.1:8377".to_string());
     let trust_raw = std::env::var("FLUX_TRUST_PEER").unwrap_or_default();
@@ -1640,9 +1879,14 @@ async fn serve() {
         state_dir,
     });
 
-    // Local control socket — the CLI's path to the daemon, which
+    // Local control channel — the CLI's path to the daemon, which
     // keeps working when the tailnet (the MCP transport) is down.
-    tokio::spawn(control::serve(state.state_dir.clone()));
+    // (Unix socket on Linux, named pipe on Windows.)
+    control::start(state.state_dir.clone());
+
+    // Windows only: keep the capture agent alive in the active
+    // console session. No-op on Linux.
+    platform::spawn_agent_watcher(state.state_dir.clone());
 
     let app = Router::new()
         .route("/mcp", post(handle_mcp))
@@ -1721,14 +1965,35 @@ async fn serve() {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("server error");
 }
 
+/// Resolves when the platform asks the daemon to stop. Linux:
+/// never (systemd stops the process). Windows: the SCM's
+/// Stop/Shutdown control, relayed by the service host.
+async fn shutdown_signal() {
+    #[cfg(windows)]
+    {
+        loop {
+            if platform::shutdown_requested() {
+                eprintln!("flux: service stop requested — shutting down");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    #[cfg(unix)]
+    std::future::pending::<()>().await;
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn username_lookup_matches_the_uid() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n\
@@ -1738,6 +2003,7 @@ mod tests {
         assert_eq!(username_for_uid(passwd, 999), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn provision_script_grants_the_operator() {
         let script = provision_script(

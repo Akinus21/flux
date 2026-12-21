@@ -87,6 +87,9 @@ impl TsMode {
     }
 }
 
+/// On Windows the runtime path is adopt-only; this stays for
+/// the shared tests.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn mode_for(system_installed: bool) -> TsMode {
     if system_installed {
         TsMode::Adopt
@@ -96,13 +99,28 @@ pub fn mode_for(system_installed: bool) -> TsMode {
 }
 
 pub fn detect_mode() -> TsMode {
+    #[cfg(windows)]
+    {
+        // Windows is adopt-only: there is no bundled daemon to
+        // manage, whether or not Tailscale is installed yet.
+        TsMode::Adopt
+    }
+    #[cfg(not(windows))]
     mode_for(crate::system_tailscale_installed())
 }
 
-/// The systemd unit that runs the tailscaled daemon in each mode.
+/// The OS service that runs the tailscaled daemon in each
+/// mode: a systemd unit on Linux, an SCM service on Windows
+/// (adopt-only there — the MSI registers "Tailscale").
 pub fn daemon_unit(mode: TsMode) -> &'static str {
     match mode {
-        TsMode::Adopt => "tailscaled",
+        TsMode::Adopt => {
+            if cfg!(windows) {
+                "Tailscale"
+            } else {
+                "tailscaled"
+            }
+        }
         TsMode::Bundled => "tailscaled-flux",
     }
 }
@@ -142,19 +160,10 @@ fn status_json() -> Option<serde_json::Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
-/// `systemctl is-active <unit>` for a system unit, from an
-/// unprivileged process (querying needs no root). None when the
-/// answer is not a recognised state.
+/// Is the daemon's OS service active? None when the answer
+/// cannot be determined.
 fn service_active(unit: &str) -> Option<bool> {
-    let out = std::process::Command::new("systemctl")
-        .args(["is-active", unit])
-        .output()
-        .ok()?;
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "active" => Some(true),
-        "inactive" | "failed" => Some(false),
-        _ => None,
-    }
+    crate::platform::daemon_service_active(unit)
 }
 
 /// Gather the full status. Never fails: anything unreadable is
@@ -204,6 +213,14 @@ fn remedy_for(st: &TsStatus) -> Option<String> {
     if st.intent == "down" {
         return None;
     }
+    #[cfg(windows)]
+    if !crate::platform::tailscale_cli_present() {
+        return Some(
+            "Tailscale is not installed on this machine — install Tailscale for Windows (the MSI from tailscale.com) and Flux will adopt it; Flux does not bundle a Windows daemon"
+                .to_string(),
+        );
+    }
+    #[cfg(unix)]
     if st.mode == TsMode::Bundled.as_str()
         && !Path::new("/etc/systemd/system/tailscaled-flux.service").exists()
     {
@@ -213,10 +230,14 @@ fn remedy_for(st: &TsStatus) -> Option<String> {
         );
     }
     if st.daemon_active == Some(false) {
+        // `mut` is used by the unix-only elevation note below.
+        #[allow(unused_mut)]
         let mut s = format!(
-            "the {} daemon is not running — run `flux tailscale up`, or start it with: sudo systemctl start {}",
-            st.daemon_unit, st.daemon_unit
+            "the {} daemon is not running — run `flux tailscale up`, or start it with: {}",
+            st.daemon_unit,
+            crate::platform::daemon_start_hint(&st.daemon_unit)
         );
+        #[cfg(unix)]
         if crate::elevator().is_err() {
             s.push_str(" (no pkexec or sudo on this machine, so Flux cannot start it for you)");
         }
@@ -255,8 +276,8 @@ fn ensure_daemon_running() -> Result<(), String> {
     }
     match detect_mode() {
         TsMode::Adopt => {
-            eprintln!("flux: tailscaled is not running — starting it (approve the admin prompt)…");
-            crate::elevator_run(&["systemctl", "start", "tailscaled"])?;
+            eprintln!("flux: tailscaled is not running — starting it…");
+            crate::platform::start_daemon_service(daemon_unit(TsMode::Adopt))?;
         }
         TsMode::Bundled => {
             if !Path::new("/etc/systemd/system/tailscaled-flux.service").exists() {
@@ -272,7 +293,7 @@ fn ensure_daemon_running() -> Result<(), String> {
             eprintln!(
                 "flux: bundled tailscaled is not running — starting it (approve the admin prompt)…"
             );
-            crate::elevator_run(&["systemctl", "start", "tailscaled-flux"])?;
+            crate::platform::start_daemon_service("tailscaled-flux")?;
         }
     }
     match wait_backend(Duration::from_secs(15)) {
@@ -331,8 +352,18 @@ fn exec_down() -> Result<(), String> {
     if crate::run_tailscale(&["down"]).is_ok() {
         return Ok(());
     }
-    let cli = crate::tailscale_cli().to_string_lossy().into_owned();
-    crate::elevator_run(&[&cli, "down"])
+    #[cfg(unix)]
+    {
+        let cli = crate::tailscale_cli().to_string_lossy().into_owned();
+        crate::elevator_run(&[&cli, "down"])
+    }
+    #[cfg(windows)]
+    {
+        // No elevation fallback: the service is SYSTEM, so if
+        // the plain call failed, a prompt could not fix it (and
+        // Flux never prompts).
+        Err("tailscale down failed".to_string())
+    }
 }
 
 /// `tailscale down`: record intent FIRST (a daemon restart must
@@ -360,7 +391,7 @@ pub fn restart(state_dir: &Path) -> Result<TsStatus, String> {
             "the bundled tailscaled is not installed yet — run `flux tailscale up`".to_string(),
         );
     }
-    crate::elevator_run(&["systemctl", "restart", daemon_unit(mode)])?;
+    crate::platform::restart_daemon_service(daemon_unit(mode))?;
     let _ = wait_backend(Duration::from_secs(15));
     match read_intent(state_dir) {
         Intent::Up => {
@@ -415,10 +446,23 @@ mod tests {
     fn mode_and_unit_mapping() {
         assert_eq!(mode_for(true), TsMode::Adopt);
         assert_eq!(mode_for(false), TsMode::Bundled);
-        assert_eq!(daemon_unit(TsMode::Adopt), "tailscaled");
-        assert_eq!(daemon_unit(TsMode::Bundled), "tailscaled-flux");
         assert_eq!(TsMode::Adopt.as_str(), "adopt");
         assert_eq!(TsMode::Bundled.as_str(), "bundled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_units_are_systemd() {
+        assert_eq!(daemon_unit(TsMode::Adopt), "tailscaled");
+        assert_eq!(daemon_unit(TsMode::Bundled), "tailscaled-flux");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_units_are_scm_services() {
+        assert_eq!(daemon_unit(TsMode::Adopt), "Tailscale");
+        assert_eq!(detect_mode(), TsMode::Adopt);
+        assert!(crate::platform::daemon_start_hint("Tailscale").contains("sc.exe start"));
     }
 
     #[test]
@@ -442,6 +486,10 @@ mod tests {
         assert_eq!(back.dns_name.as_deref(), Some("fedora.tail1e0cf4.ts.net"));
     }
 
+    // The remedy strings are platform-shaped (systemd vs sc.exe,
+    // and Windows checks for a Tailscale install first), so the
+    // detailed walk is asserted on Linux where it is stable.
+    #[cfg(unix)]
     #[test]
     fn remedy_points_at_the_broken_step() {
         let base = TsStatus {

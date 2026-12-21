@@ -54,6 +54,40 @@ itself at startup. If your MCP client cannot present the token
 (some connector tunnels cannot), see `FLUX_TRUST_PEER` in the
 security model below.
 
+## Windows
+
+Flux also runs on Windows (x86_64), built by the same release
+pipeline. Homebrew does not install natively on Windows outside
+WSL, so the Windows download is the release asset
+**`flux-windows-x86_64.zip`** on the same GitHub release as the
+Linux tarballs (WSL2 users can simply use the Linux build from
+the tap). The design is documented in
+[docs/windows-port.md](docs/windows-port.md); the short version:
+
+1. Install [Tailscale for Windows](https://tailscale.com/download/windows)
+   (the MSI) and sign in. Flux adopts that install — there is
+   no bundled Windows daemon.
+2. Unzip `flux-windows-x86_64.zip` and keep `flux.exe` and
+   `flux-agent.exe` together in one folder.
+3. From an **elevated** terminal, run `flux setup`. That single
+   UAC prompt is the only one in Flux's lifecycle: setup
+   registers the **Flux** Windows service (LocalSystem,
+   auto-start at boot), writes state to `%ProgramData%\Flux`
+   (token, audit log, `flux.conf`), and starts the service.
+
+The service runs as SYSTEM in session 0 and owns the HTTP
+listener, token auth, and every non-desktop tool; a small
+capture agent (`flux-agent.exe`) is launched into each
+interactive session to take screenshots on request, and
+re-targets on user switch. Keyboard/mouse control tools are
+**not** part of the Windows port — they answer
+unsupported-on-Windows. Because the service is already fully
+privileged, `run_elevated` executes directly inside it: no UAC
+prompt ever occurs after setup. The secure desktop (UAC
+consent, Ctrl+Alt+Del, the logon screen) cannot be captured by
+design; a screenshot taken then returns the lock/logon state
+at best.
+
 ## Tailscale: a Flux dependency
 
 The daemon owns the connection. Concretely:

@@ -61,7 +61,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 }
 
 fn state_dir() -> PathBuf {
-    crate::home_dir().join(".local/state/flux")
+    crate::platform::state_dir(&crate::home_dir())
 }
 
 /// Render the tailscale block of a status report.
@@ -78,7 +78,13 @@ pub fn format_tailscale(st: &TsStatus) -> String {
         Some(false) => "inactive",
         None => "unknown",
     };
-    s.push_str(&format!("  daemon:    {}.service {daemon}\n", st.daemon_unit));
+    let daemon_label = if cfg!(windows) {
+        // SCM service names take no suffix.
+        st.daemon_unit.clone()
+    } else {
+        format!("{}.service", st.daemon_unit)
+    };
+    s.push_str(&format!("  daemon:    {daemon_label} {daemon}\n"));
     let state = st.backend_state.as_deref().unwrap_or("unknown");
     if st.backend_state.is_some() {
         s.push_str(&format!(
@@ -206,9 +212,13 @@ fn cmd_ts_up() -> i32 {
 fn cmd_ts_via_daemon(op: &str, cmd: &str) -> i32 {
     let sd = state_dir();
     if !control::daemon_reachable(&sd) {
+        let hint = if cfg!(windows) {
+            "Start the Flux service first (sc.exe start Flux)."
+        } else {
+            "Start it first (systemctl --user start flux, or brew services start flux)."
+        };
         eprintln!(
-            "flux: the flux daemon is not running, so it cannot {op} tailscale. \
-             Start it first (systemctl --user start flux, or brew services start flux)."
+            "flux: the flux daemon is not running, so it cannot {op} tailscale. {hint}"
         );
         return 1;
     }
@@ -303,6 +313,10 @@ mod tests {
         assert!(parse(&argv(&["status", "extra"])).is_err());
     }
 
+    // The rendered daemon label is platform-shaped
+    // ("tailscaled.service" vs "Tailscale"); these assertions
+    // pin the Linux rendering.
+    #[cfg(unix)]
     #[test]
     fn format_tailscale_shows_the_facts() {
         let st = TsStatus {
@@ -326,6 +340,7 @@ mod tests {
         assert!(out.contains("note:      the tailscaled daemon is not running"), "{out}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn format_tailscale_down_intent() {
         let st = TsStatus {

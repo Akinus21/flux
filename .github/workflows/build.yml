@@ -18,6 +18,11 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    # Consumed by build-windows so the Windows binaries are
+    # built from the release tag (their crate version matches
+    # the release). Empty on pull requests.
+    outputs:
+      new_tag: ${{ steps.release.outputs.new_tag }}
 
     steps:
       - name: Checkout
@@ -239,3 +244,72 @@ jobs:
           git add Formula/flux.rb
           git commit -m "Update flux to ${NEW_TAG}"
           git push origin "HEAD:master"
+
+  # Windows (x86_64-pc-windows-msvc): the second half of the
+  # one-pipeline-two-platforms release. On pull requests this is
+  # a compile + unit-test gate. On main it builds from the tag
+  # the Linux job just created (so `flux --version` matches the
+  # release) and attaches flux-windows-x86_64.zip — flux.exe
+  # (the SYSTEM service) plus flux-agent.exe (the per-session
+  # capture agent) — to the same GitHub release. Homebrew does
+  # not install natively on Windows; the release asset is the
+  # Windows download, the tap stays the Linux channel. See
+  # docs/windows-port.md.
+  build-windows:
+    runs-on: windows-latest
+    needs: build
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # On main: the release tag (crate version already
+          # synced by the Linux job). On PRs: the PR head.
+          ref: ${{ needs.build.outputs.new_tag || github.sha }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Test (Windows)
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Build (release, Windows)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Verify binaries
+        shell: pwsh
+        run: |
+          foreach ($bin in @("flux.exe", "flux-agent.exe")) {
+            $path = "target/x86_64-pc-windows-msvc/release/$bin"
+            if (-not (Test-Path $path)) { Write-Error "$bin not found"; exit 1 }
+            $size = (Get-Item $path).Length
+            Write-Host "$bin size: $size bytes"
+            if ($size -lt 100000) { Write-Error "$bin too small ($size bytes)"; exit 1 }
+          }
+
+      - name: Attach Windows asset to the release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ needs.build.outputs.new_tag }}"
+          if (-not $tag) { Write-Error "no release tag from the Linux job"; exit 1 }
+          Compress-Archive `
+            -Path target/x86_64-pc-windows-msvc/release/flux.exe, target/x86_64-pc-windows-msvc/release/flux-agent.exe `
+            -DestinationPath flux-windows-x86_64.zip
+          gh release upload $tag flux-windows-x86_64.zip --clobber
