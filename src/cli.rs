@@ -25,10 +25,13 @@ usage:
   flux tailscale up         bring tailscale up (daemon, or directly if it's down)
   flux tailscale down       take tailscale down (the daemon will leave it down)
   flux tailscale restart    restart the tailscaled daemon
-  flux setup [--bind <value>] [--trust <peer>]...
+  flux setup [--bind <value>] [--trust-peer <peer>]...
                             set flux up on this machine — tailscale,
                             service, config, linger. First run does
-                            everything; re-running only fills gaps.
+                            everything; re-running fills gaps and
+                            updates setup's own service config.
+                            --trust-peer is repeatable and takes a
+                            comma-separated list (--trust works too).
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -232,6 +235,7 @@ fn cmd_ts_via_daemon(op: &str, cmd: &str) -> i32 {
 fn parse_setup(args: &[String]) -> Result<crate::setup::Opts, String> {
     let mut opts = crate::setup::Opts {
         bind: "tailscale".to_string(),
+        bind_explicit: false,
         trusts: Vec::new(),
     };
     let mut it = args.iter().skip(1);
@@ -242,12 +246,22 @@ fn parse_setup(args: &[String]) -> Result<crate::setup::Opts, String> {
                     .next()
                     .ok_or("--bind needs a value (e.g. tailscale, 127.0.0.1:8377)")?
                     .clone();
+                opts.bind_explicit = true;
             }
-            "--trust" => {
-                let peer = it
+            // --trust-peer is the documented name; --trust is
+            // the original spelling, kept working. The value is
+            // the FLUX_TRUST_PEER list itself: comma-separated,
+            // exactly as main.rs parses it.
+            "--trust-peer" | "--trust" => {
+                let value = it
                     .next()
-                    .ok_or("--trust needs a value (an IP, or name:<device>)")?;
-                opts.trusts.push(peer.clone());
+                    .ok_or("--trust-peer needs a value (an IP, or name:<device>)")?;
+                opts.trusts.extend(
+                    value
+                        .split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty()),
+                );
             }
             other => return Err(format!("unknown setup option: {other}")),
         }
@@ -311,6 +325,43 @@ mod tests {
         assert!(parse(&argv(&["tailscale"])).is_err());
         assert!(parse(&argv(&["tailscale", "bogus"])).is_err());
         assert!(parse(&argv(&["status", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parse_setup_defaults_and_flags() {
+        let opts = parse_setup(&argv(&["setup"])).unwrap();
+        assert_eq!(opts.bind, "tailscale");
+        assert!(!opts.bind_explicit);
+        assert!(opts.trusts.is_empty());
+
+        let opts = parse_setup(&argv(&["setup", "--bind", "127.0.0.1:8377"])).unwrap();
+        assert_eq!(opts.bind, "127.0.0.1:8377");
+        assert!(opts.bind_explicit);
+    }
+
+    #[test]
+    fn parse_setup_trust_peer_forms() {
+        // Repeatable flag.
+        let opts = parse_setup(&argv(&[
+            "setup",
+            "--trust-peer",
+            "100.1.1.1",
+            "--trust-peer",
+            "name:other",
+        ]))
+        .unwrap();
+        assert_eq!(opts.trusts, vec!["100.1.1.1", "name:other"]);
+        // Comma-separated list in one value — the same shape
+        // FLUX_TRUST_PEER itself takes.
+        let opts = parse_setup(&argv(&["setup", "--trust-peer", "100.1.1.1, name:other"])).unwrap();
+        assert_eq!(opts.trusts, vec!["100.1.1.1", "name:other"]);
+        // The original --trust spelling still works.
+        let opts = parse_setup(&argv(&["setup", "--trust", "100.1.1.1"])).unwrap();
+        assert_eq!(opts.trusts, vec!["100.1.1.1"]);
+        // Missing values and unknown options are errors.
+        assert!(parse_setup(&argv(&["setup", "--trust-peer"])).is_err());
+        assert!(parse_setup(&argv(&["setup", "--bind"])).is_err());
+        assert!(parse_setup(&argv(&["setup", "--bogus"])).is_err());
     }
 
     // The rendered daemon label is platform-shaped

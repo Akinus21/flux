@@ -25,10 +25,13 @@ hand.
    else itself: provisions and logs in Tailscale, creates and
    starts the service, writes the bind/trust configuration, and
    enables linger so the daemon survives logout. Add
-   `--trust <ip>` (repeatable; `name:<device>` works too) to let
-   specific peers in without the bearer token. Re-running setup
-   is safe — it fills gaps and never overwrites configuration
-   that already exists.
+   `--trust-peer <ip>` (repeatable, comma-separated;
+   `name:<device>` works too) to let specific peers in without
+   the bearer token. Setup writes the service environment
+   (FLUX_BIND / FLUX_TRUST_PEER) into its own systemd drop-in
+   itself — no hand-written unit files. Re-running setup is
+   safe: it fills gaps, updates its own drop-in in place, and
+   never overwrites configuration you wrote yourself.
    - Homebrew: `brew install akinus21/tap/flux`, then `flux setup`
    - Or download the release tarball (it contains `flux` plus the
      `tailscale`/`tailscaled` binaries — keep them together), put
